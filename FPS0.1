@@ -1,0 +1,813 @@
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+local LOCK_KEY = Enum.KeyCode.RightControl
+local ACCESS_KEY = "free2h"
+local SKILL_KEY = "skill2h"
+
+local Terrain = Workspace:FindFirstChildOfClass("Terrain")
+local orig = setmetatable({}, { __mode = "k" })
+local enabled = {}
+local boostOn = false
+local locked = true
+local scalePct = 0
+local skillOn = false
+local skillPct = 50
+local skillLocked = true
+local rolls = setmetatable({}, { __mode = "k" })
+local skillTracked = setmetatable({}, { __mode = "k" })
+
+local function setProp(obj, prop, val, on)
+	pcall(function()
+		if on then
+			orig[obj] = orig[obj] or {}
+			if orig[obj][prop] == nil then
+				orig[obj][prop] = obj[prop]
+			end
+			obj[prop] = val
+		else
+			local o = orig[obj]
+			if o and o[prop] ~= nil then
+				obj[prop] = o[prop]
+			end
+		end
+	end)
+end
+
+local function scaleProp(obj, prop, f)
+	pcall(function()
+		orig[obj] = orig[obj] or {}
+		if orig[obj][prop] == nil then
+			orig[obj][prop] = obj[prop]
+		end
+		obj[prop] = orig[obj][prop] * f
+	end)
+end
+
+local function scaleRule(o)
+	local f = 1 - scalePct / 100
+	if o:IsA("ParticleEmitter") then
+		scaleProp(o, "Rate", f)
+	elseif o:IsA("BloomEffect") or o:IsA("SunRaysEffect") then
+		scaleProp(o, "Intensity", f)
+	elseif o:IsA("BlurEffect") then
+		scaleProp(o, "Size", f)
+	elseif o:IsA("Atmosphere") then
+		scaleProp(o, "Density", f)
+	end
+end
+
+local function applyEffectScale()
+	if boostOn then
+		return
+	end
+	task.spawn(function()
+		for _, v in ipairs(Lighting:GetChildren()) do
+			scaleRule(v)
+		end
+		for i, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("ParticleEmitter") then
+				scaleRule(obj)
+			end
+			if i % 1500 == 0 then
+				task.wait()
+			end
+		end
+	end)
+end
+
+local function inCharacter(o)
+	local m = o:FindFirstAncestorOfClass("Model")
+	while m do
+		if m:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		m = m.Parent and m.Parent:FindFirstAncestorOfClass("Model")
+	end
+	return false
+end
+
+local function skillKind(o)
+	if o:IsA("ParticleEmitter") or o:IsA("Trail") or o:IsA("Beam") or o:IsA("Smoke") or o:IsA("Fire")
+		or o:IsA("Sparkles") or o:IsA("PointLight") or o:IsA("SpotLight") or o:IsA("SurfaceLight")
+		or o:IsA("Highlight") or o:IsA("Explosion") then
+		return "fx"
+	end
+	if o:IsA("BasePart") and not o:IsA("Terrain") and not o.CanCollide and not inCharacter(o) then
+		return "part"
+	end
+	return nil
+end
+
+local function applySkill(o)
+	local kind = skillTracked[o] or skillKind(o)
+	if not kind then
+		return
+	end
+	skillTracked[o] = kind
+	if rolls[o] == nil then
+		rolls[o] = math.random()
+	end
+	local hide = skillOn and rolls[o] < skillPct / 100
+	if kind == "part" then
+		setProp(o, "LocalTransparencyModifier", 1, hide)
+		setProp(o, "CastShadow", false, hide)
+	elseif o:IsA("ParticleEmitter") then
+		if hide or not (boostOn and enabled.particles) then
+			setProp(o, "Enabled", false, hide)
+			setProp(o, "Rate", 0, hide)
+			setProp(o, "Lifetime", NumberRange.new(0), hide)
+		end
+	elseif o:IsA("Explosion") then
+		setProp(o, "Visible", false, hide)
+	elseif hide or not (boostOn and enabled.particles) then
+		setProp(o, "Enabled", false, hide)
+	end
+end
+
+local function reapplySkill()
+	for o in pairs(skillTracked) do
+		pcall(applySkill, o)
+	end
+end
+
+local objectRules = {
+	materials = function(o, on)
+		if o:IsA("BasePart") then
+			setProp(o, "Material", Enum.Material.SmoothPlastic, on)
+			setProp(o, "Reflectance", 0, on)
+			setProp(o, "CastShadow", false, on)
+		end
+	end,
+	particles = function(o, on)
+		if o:IsA("ParticleEmitter") then
+			setProp(o, "Rate", 0, on)
+			setProp(o, "Lifetime", NumberRange.new(0), on)
+		end
+		if o:IsA("ParticleEmitter") or o:IsA("Trail") or o:IsA("Smoke") or o:IsA("Fire") or o:IsA("Sparkles") then
+			setProp(o, "Enabled", false, on)
+		end
+	end,
+	textures = function(o, on)
+		if o:IsA("Decal") or o:IsA("Texture") then
+			setProp(o, "Transparency", 1, on)
+		end
+	end,
+}
+
+local globalRules = {
+	shadows = function(on)
+		setProp(Lighting, "GlobalShadows", false, on)
+	end,
+	effects = function(on)
+		for _, v in ipairs(Lighting:GetChildren()) do
+			if v:IsA("Atmosphere") then
+				setProp(v, "Density", 0, on)
+				setProp(v, "Haze", 0, on)
+			elseif v:IsA("BlurEffect") or v:IsA("SunRaysEffect") or v:IsA("ColorCorrectionEffect")
+				or v:IsA("BloomEffect") or v:IsA("DepthOfFieldEffect") then
+				setProp(v, "Enabled", false, on)
+			end
+		end
+	end,
+	water = function(on)
+		if Terrain then
+			setProp(Terrain, "WaterWaveSize", 0, on)
+			setProp(Terrain, "WaterWaveSpeed", 0, on)
+			setProp(Terrain, "WaterReflectance", 0, on)
+			setProp(Terrain, "WaterTransparency", 1, on)
+			setProp(Terrain, "Decoration", false, on)
+		end
+	end,
+	quality = function(on)
+		pcall(function()
+			setProp(settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01, on)
+		end)
+	end,
+}
+
+local function setFeature(name, on)
+	enabled[name] = on
+	local g = globalRules[name]
+	if g then
+		pcall(g, on)
+		return
+	end
+	local rule = objectRules[name]
+	if rule then
+		task.spawn(function()
+			for i, obj in ipairs(Workspace:GetDescendants()) do
+				pcall(rule, obj, on)
+				if i % 1500 == 0 then
+					task.wait()
+				end
+			end
+		end)
+	end
+end
+local function setBoost(on)
+	boostOn = on
+	for name in pairs(globalRules) do
+		setFeature(name, on)
+	end
+	for name in pairs(objectRules) do
+		setFeature(name, on)
+	end
+	if not on and scalePct > 0 then
+		task.delay(0.5, applyEffectScale)
+	end
+end
+
+Workspace.DescendantAdded:Connect(function(obj)
+	if boostOn then
+		for name, rule in pairs(objectRules) do
+			if enabled[name] then
+				pcall(rule, obj, true)
+			end
+		end
+	elseif scalePct > 0 and obj:IsA("ParticleEmitter") then
+		scaleRule(obj)
+	end
+	if skillOn then
+		task.defer(function()
+			pcall(applySkill, obj)
+		end)
+	end
+end)
+
+task.spawn(function()
+	local t = 0
+	while true do
+		task.wait(1)
+		if boostOn then
+			for _, g in pairs(globalRules) do
+				pcall(g, true)
+			end
+			t += 1
+			if t >= 15 then
+				t = 0
+				for i, obj in ipairs(Workspace:GetDescendants()) do
+					for name, rule in pairs(objectRules) do
+						if enabled[name] then
+							pcall(rule, obj, true)
+						end
+					end
+					if i % 800 == 0 then
+						task.wait()
+						if not boostOn then
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+end)
+
+local GREEN = Color3.fromRGB(80, 220, 120)
+local YELLOW = Color3.fromRGB(240, 200, 60)
+local RED = Color3.fromRGB(230, 70, 70)
+
+local function hex(c)
+	return string.format("rgb(%d,%d,%d)", c.R * 255, c.G * 255, c.B * 255)
+end
+
+local function fpsColor(f)
+	if f >= 50 then
+		return GREEN
+	elseif f >= 30 then
+		return YELLOW
+	end
+	return RED
+end
+
+local function pingColor(p)
+	if p <= 100 then
+		return GREEN
+	elseif p <= 200 then
+		return YELLOW
+	end
+	return RED
+end
+
+local function getPing()
+	local ok, v = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	if ok and v then
+		return math.floor(v + 0.5)
+	end
+	return math.floor(Players.LocalPlayer:GetNetworkPing() * 2000)
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "FPSBoosterGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+
+local function corner(parent, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = parent
+end
+
+local hud = Instance.new("TextLabel")
+hud.AnchorPoint = Vector2.new(1, 0)
+hud.Position = UDim2.new(1, -10, 0, 4)
+hud.Size = UDim2.fromOffset(165, 20)
+hud.BackgroundColor3 = Color3.new(0, 0, 0)
+hud.BackgroundTransparency = 0.45
+hud.BorderSizePixel = 0
+hud.RichText = true
+hud.Text = ""
+hud.TextColor3 = Color3.new(1, 1, 1)
+hud.Font = Enum.Font.GothamBold
+hud.TextSize = 12
+hud.Parent = gui
+corner(hud, 6)
+
+local menu = Instance.new("Frame")
+menu.Size = UDim2.fromOffset(230, 276)
+menu.Position = UDim2.fromOffset(20, 80)
+menu.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+menu.BorderSizePixel = 0
+menu.Parent = gui
+corner(menu, 10)
+
+local square = Instance.new("TextButton")
+square.Size = UDim2.fromOffset(46, 46)
+square.Position = menu.Position
+square.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+square.Text = "FPS"
+square.TextColor3 = GREEN
+square.Font = Enum.Font.GothamBold
+square.TextSize = 14
+square.Visible = false
+square.Parent = gui
+corner(square, 10)
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 34)
+titleBar.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = menu
+corner(titleBar, 10)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -44, 1, 0)
+title.Position = UDim2.fromOffset(12, 0)
+title.BackgroundTransparency = 1
+title.Text = "FPS Booster"
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = titleBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(28, 24)
+closeBtn.Position = UDim2.new(1, -34, 0, 5)
+closeBtn.BackgroundColor3 = Color3.fromRGB(200, 70, 70)
+closeBtn.Text = "–"
+closeBtn.TextColor3 = Color3.new(1, 1, 1)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 16
+closeBtn.Parent = titleBar
+corner(closeBtn, 6)
+
+local boostBtn = Instance.new("TextButton")
+boostBtn.Size = UDim2.new(1, -16, 0, 36)
+boostBtn.Position = UDim2.fromOffset(8, 42)
+boostBtn.TextColor3 = Color3.new(1, 1, 1)
+boostBtn.Font = Enum.Font.GothamBold
+boostBtn.TextSize = 14
+boostBtn.Parent = menu
+corner(boostBtn, 8)
+
+local effLabel = Instance.new("TextLabel")
+effLabel.Size = UDim2.new(1, -16, 0, 18)
+effLabel.Position = UDim2.fromOffset(8, 86)
+effLabel.BackgroundTransparency = 1
+effLabel.Text = "Hiệu ứng"
+effLabel.TextColor3 = Color3.fromRGB(170, 170, 180)
+effLabel.Font = Enum.Font.Gotham
+effLabel.TextSize = 12
+effLabel.TextXAlignment = Enum.TextXAlignment.Left
+effLabel.Parent = menu
+local minusBtn = Instance.new("TextButton")
+minusBtn.Size = UDim2.fromOffset(36, 30)
+minusBtn.Position = UDim2.fromOffset(8, 106)
+minusBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+minusBtn.Text = "–10%"
+minusBtn.TextColor3 = Color3.new(1, 1, 1)
+minusBtn.Font = Enum.Font.GothamBold
+minusBtn.TextSize = 11
+minusBtn.Parent = menu
+corner(minusBtn, 6)
+
+local plusBtn = Instance.new("TextButton")
+plusBtn.Size = UDim2.fromOffset(36, 30)
+plusBtn.Position = UDim2.new(1, -44, 0, 106)
+plusBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+plusBtn.Text = "+10%"
+plusBtn.TextColor3 = Color3.new(1, 1, 1)
+plusBtn.Font = Enum.Font.GothamBold
+plusBtn.TextSize = 11
+plusBtn.Parent = menu
+corner(plusBtn, 6)
+
+local pctLabel = Instance.new("TextLabel")
+pctLabel.Size = UDim2.new(1, -96, 0, 30)
+pctLabel.Position = UDim2.fromOffset(48, 106)
+pctLabel.BackgroundTransparency = 1
+pctLabel.TextColor3 = Color3.new(1, 1, 1)
+pctLabel.Font = Enum.Font.GothamBold
+pctLabel.TextSize = 13
+pctLabel.Parent = menu
+
+local lockLabel = Instance.new("TextLabel")
+lockLabel.Size = UDim2.new(1, -16, 0, 20)
+lockLabel.Position = UDim2.fromOffset(8, 142)
+lockLabel.BackgroundTransparency = 1
+lockLabel.Font = Enum.Font.Gotham
+lockLabel.TextSize = 12
+lockLabel.TextXAlignment = Enum.TextXAlignment.Left
+lockLabel.Parent = menu
+
+local skillPanel = Instance.new("Frame")
+skillPanel.Size = UDim2.new(1, -16, 0, 100)
+skillPanel.Position = UDim2.fromOffset(8, 168)
+skillPanel.BackgroundColor3 = Color3.fromRGB(35, 35, 43)
+skillPanel.BorderSizePixel = 0
+skillPanel.Parent = menu
+corner(skillPanel, 8)
+
+local skillTitle = Instance.new("TextLabel")
+skillTitle.Size = UDim2.new(1, -16, 0, 18)
+skillTitle.Position = UDim2.fromOffset(8, 4)
+skillTitle.BackgroundTransparency = 1
+skillTitle.Text = "Chiêu thức (kiểu Blox Fruits)"
+skillTitle.TextColor3 = Color3.fromRGB(170, 170, 180)
+skillTitle.Font = Enum.Font.Gotham
+skillTitle.TextSize = 12
+skillTitle.TextXAlignment = Enum.TextXAlignment.Left
+skillTitle.Parent = skillPanel
+
+local skillBtn = Instance.new("TextButton")
+skillBtn.Size = UDim2.new(1, -16, 0, 32)
+skillBtn.Position = UDim2.fromOffset(8, 24)
+skillBtn.TextColor3 = Color3.new(1, 1, 1)
+skillBtn.Font = Enum.Font.GothamBold
+skillBtn.TextSize = 12
+skillBtn.Parent = skillPanel
+corner(skillBtn, 6)
+
+local skillMinus = Instance.new("TextButton")
+skillMinus.Size = UDim2.fromOffset(36, 28)
+skillMinus.Position = UDim2.fromOffset(8, 64)
+skillMinus.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+skillMinus.Text = "–10%"
+skillMinus.TextColor3 = Color3.new(1, 1, 1)
+skillMinus.Font = Enum.Font.GothamBold
+skillMinus.TextSize = 11
+skillMinus.Parent = skillPanel
+corner(skillMinus, 6)
+
+local skillPlus = Instance.new("TextButton")
+skillPlus.Size = UDim2.fromOffset(36, 28)
+skillPlus.Position = UDim2.new(1, -44, 0, 64)
+skillPlus.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+skillPlus.Text = "+10%"
+skillPlus.TextColor3 = Color3.new(1, 1, 1)
+skillPlus.Font = Enum.Font.GothamBold
+skillPlus.TextSize = 11
+skillPlus.Parent = skillPanel
+corner(skillPlus, 6)
+
+local skillPctLabel = Instance.new("TextLabel")
+skillPctLabel.Size = UDim2.new(1, -96, 0, 28)
+skillPctLabel.Position = UDim2.fromOffset(48, 64)
+skillPctLabel.BackgroundTransparency = 1
+skillPctLabel.TextColor3 = Color3.new(1, 1, 1)
+skillPctLabel.Font = Enum.Font.GothamBold
+skillPctLabel.TextSize = 13
+skillPctLabel.Parent = skillPanel
+
+local skillOverlay = Instance.new("Frame")
+skillOverlay.Size = UDim2.new(1, 0, 1, 0)
+skillOverlay.BackgroundColor3 = Color3.fromRGB(35, 35, 43)
+skillOverlay.BorderSizePixel = 0
+skillOverlay.ZIndex = 10
+skillOverlay.Parent = skillPanel
+corner(skillOverlay, 8)
+
+local skillLockTitle = Instance.new("TextLabel")
+skillLockTitle.Size = UDim2.new(1, -16, 0, 16)
+skillLockTitle.Position = UDim2.fromOffset(8, 4)
+skillLockTitle.BackgroundTransparency = 1
+skillLockTitle.Text = "Mục chiêu thức đã khóa"
+skillLockTitle.TextColor3 = RED
+skillLockTitle.Font = Enum.Font.GothamBold
+skillLockTitle.TextSize = 12
+skillLockTitle.TextXAlignment = Enum.TextXAlignment.Left
+skillLockTitle.ZIndex = 11
+skillLockTitle.Parent = skillOverlay
+
+local skillKeyBox = Instance.new("TextBox")
+skillKeyBox.Size = UDim2.new(1, -16, 0, 28)
+skillKeyBox.Position = UDim2.fromOffset(8, 22)
+skillKeyBox.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+skillKeyBox.PlaceholderText = "Nhập code"
+skillKeyBox.PlaceholderColor3 = Color3.fromRGB(130, 130, 140)
+skillKeyBox.Text = ""
+skillKeyBox.TextColor3 = Color3.new(1, 1, 1)
+skillKeyBox.Font = Enum.Font.Gotham
+skillKeyBox.TextSize = 13
+skillKeyBox.ClearTextOnFocus = true
+skillKeyBox.ZIndex = 11
+skillKeyBox.Parent = skillOverlay
+corner(skillKeyBox, 6)
+
+local skillUnlockBtn = Instance.new("TextButton")
+skillUnlockBtn.Size = UDim2.new(1, -16, 0, 28)
+skillUnlockBtn.Position = UDim2.fromOffset(8, 54)
+skillUnlockBtn.BackgroundColor3 = Color3.fromRGB(60, 90, 200)
+skillUnlockBtn.Text = "MỞ MỤC NÀY"
+skillUnlockBtn.TextColor3 = Color3.new(1, 1, 1)
+skillUnlockBtn.Font = Enum.Font.GothamBold
+skillUnlockBtn.TextSize = 12
+skillUnlockBtn.ZIndex = 11
+skillUnlockBtn.Parent = skillOverlay
+corner(skillUnlockBtn, 6)
+
+local skillKeyMsg = Instance.new("TextLabel")
+skillKeyMsg.Size = UDim2.new(1, -16, 0, 14)
+skillKeyMsg.Position = UDim2.fromOffset(8, 84)
+skillKeyMsg.BackgroundTransparency = 1
+skillKeyMsg.Text = ""
+skillKeyMsg.TextColor3 = RED
+skillKeyMsg.Font = Enum.Font.Gotham
+skillKeyMsg.TextSize = 11
+skillKeyMsg.ZIndex = 11
+skillKeyMsg.Parent = skillOverlay
+
+local function refreshSkillBtn()
+	skillBtn.Text = "GIẢM HIỆU ỨNG CHIÊU:  " .. (skillOn and "BẬT" or "TẮT")
+	skillBtn.BackgroundColor3 = skillOn and Color3.fromRGB(40, 140, 80) or Color3.fromRGB(60, 90, 200)
+	skillPctLabel.Text = "Giảm chiêu: " .. skillPct .. "%"
+end
+
+local function refreshSkillLock()
+	skillOverlay.Visible = skillLocked
+end
+
+local function tryUnlockSkill()
+	if skillKeyBox.Text == SKILL_KEY then
+		skillLocked = false
+		skillKeyBox.Text = ""
+		skillKeyMsg.Text = ""
+		refreshSkillLock()
+	else
+		skillKeyBox.Text = ""
+		skillKeyMsg.Text = "Sai code"
+	end
+end
+
+refreshSkillBtn()
+refreshSkillLock()
+
+skillUnlockBtn.Activated:Connect(tryUnlockSkill)
+skillKeyBox.FocusLost:Connect(function(enter)
+	if enter then
+		tryUnlockSkill()
+	end
+end)
+
+skillBtn.Activated:Connect(function()
+	if locked or skillLocked then
+		return
+	end
+	skillOn = not skillOn
+	reapplySkill()
+	refreshSkillBtn()
+end)
+
+local function stepSkill(d)
+	if locked or skillLocked then
+		return
+	end
+	skillPct = math.clamp(skillPct + d, 0, 100)
+	reapplySkill()
+	refreshSkillBtn()
+end
+skillMinus.Activated:Connect(function()
+	stepSkill(-10)
+end)
+
+skillPlus.Activated:Connect(function()
+	stepSkill(10)
+end)
+
+local overlay = Instance.new("Frame")
+overlay.Position = UDim2.fromOffset(0, 34)
+overlay.Size = UDim2.new(1, 0, 1, -34)
+overlay.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+overlay.BorderSizePixel = 0
+overlay.ZIndex = 10
+overlay.Parent = menu
+corner(overlay, 10)
+
+local keyBox = Instance.new("TextBox")
+keyBox.Size = UDim2.new(1, -16, 0, 34)
+keyBox.Position = UDim2.fromOffset(8, 14)
+keyBox.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+keyBox.PlaceholderText = "Nhập key để mở khóa"
+keyBox.PlaceholderColor3 = Color3.fromRGB(130, 130, 140)
+keyBox.Text = ""
+keyBox.TextColor3 = Color3.new(1, 1, 1)
+keyBox.Font = Enum.Font.Gotham
+keyBox.TextSize = 14
+keyBox.ClearTextOnFocus = true
+keyBox.ZIndex = 11
+keyBox.Parent = overlay
+corner(keyBox, 6)
+
+local unlockBtn = Instance.new("TextButton")
+unlockBtn.Size = UDim2.new(1, -16, 0, 34)
+unlockBtn.Position = UDim2.fromOffset(8, 56)
+unlockBtn.BackgroundColor3 = Color3.fromRGB(60, 90, 200)
+unlockBtn.Text = "MỞ KHÓA"
+unlockBtn.TextColor3 = Color3.new(1, 1, 1)
+unlockBtn.Font = Enum.Font.GothamBold
+unlockBtn.TextSize = 14
+unlockBtn.ZIndex = 11
+unlockBtn.Parent = overlay
+corner(unlockBtn, 6)
+
+local keyMsg = Instance.new("TextLabel")
+keyMsg.Size = UDim2.new(1, -16, 0, 20)
+keyMsg.Position = UDim2.fromOffset(8, 98)
+keyMsg.BackgroundTransparency = 1
+keyMsg.Text = ""
+keyMsg.TextColor3 = RED
+keyMsg.Font = Enum.Font.Gotham
+keyMsg.TextSize = 12
+keyMsg.ZIndex = 11
+keyMsg.Parent = overlay
+
+local function refreshBoost()
+	boostBtn.Text = "TỐI ƯU FPS:  " .. (boostOn and "BẬT" or "TẮT")
+	boostBtn.BackgroundColor3 = boostOn and Color3.fromRGB(40, 140, 80) or Color3.fromRGB(60, 90, 200)
+end
+
+local function refreshPct()
+	pctLabel.Text = "Giảm hiệu ứng: " .. scalePct .. "%"
+end
+
+local function refreshLock()
+	overlay.Visible = locked
+	if locked then
+		title.Text = "FPS Booster [KHÓA]"
+		square.TextColor3 = RED
+	else
+		lockLabel.Text = "Đã mở khóa  (" .. LOCK_KEY.Name .. " để khóa)"
+		lockLabel.TextColor3 = Color3.fromRGB(170, 170, 180)
+		title.Text = "FPS Booster"
+		square.TextColor3 = GREEN
+	end
+end
+
+local function tryUnlock()
+	if keyBox.Text == ACCESS_KEY then
+		locked = false
+		keyBox.Text = ""
+		keyMsg.Text = ""
+		refreshLock()
+	else
+		keyBox.Text = ""
+		keyMsg.Text = "Sai key, thử lại"
+	end
+end
+
+refreshBoost()
+refreshPct()
+refreshLock()
+
+unlockBtn.Activated:Connect(tryUnlock)
+keyBox.FocusLost:Connect(function(enter)
+	if enter then
+		tryUnlock()
+	end
+end)
+
+boostBtn.Activated:Connect(function()
+	if locked then
+		return
+	end
+	setBoost(not boostOn)
+	refreshBoost()
+end)
+
+local function stepScale(d)
+	if locked then
+		return
+	end
+	scalePct = math.clamp(scalePct + d, 0, 100)
+	refreshPct()
+	applyEffectScale()
+end
+
+minusBtn.Activated:Connect(function()
+	stepScale(-10)
+end)
+
+plusBtn.Activated:Connect(function()
+	stepScale(10)
+end)
+
+local frames, acc = 0, 0
+RunService.RenderStepped:Connect(function(dt)
+	frames += 1
+	acc += dt
+	if acc >= 0.5 then
+		local fps = math.floor(frames / acc + 0.5)
+		local ping = getPing()
+		frames, acc = 0, 0
+		hud.Text = string.format(
+			'<font color="%s">FPS %d</font>  |  <font color="%s">Ping %dms</font>',
+			hex(fpsColor(fps)), fps, hex(pingColor(ping)), ping
+		)
+	end
+end)
+
+local function makeDraggable(handle, target, onTap)
+	local dragging, startInput, startPos, moved
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			startInput = input.Position
+			startPos = target.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			if d.Magnitude > 5 then
+				moved = true
+			end
+			if moved and not locked then
+				target.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+			end
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			if not moved and onTap then
+				onTap()
+			end
+		end
+	end)
+end
+
+local function openMenu()
+	menu.Position = square.Position
+	square.Visible = false
+	menu.Visible = true
+end
+
+local function closeMenu()
+	square.Position = menu.Position
+	menu.Visible = false
+	square.Visible = true
+end
+
+makeDraggable(titleBar, menu)
+makeDraggable(square, square, openMenu)
+closeBtn.Activated:Connect(closeMenu)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then
+		return
+	end
+	if input.KeyCode == TOGGLE_KEY then
+		if menu.Visible then
+			closeMenu()
+		else
+			openMenu()
+		end
+	elseif input.KeyCode == LOCK_KEY and not locked then
+		locked = true
+		skillLocked = true
+		refreshLock()
+		refreshSkillLock()
+	end
+end)
