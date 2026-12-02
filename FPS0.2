@@ -1,0 +1,641 @@
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+local LOCK_KEY = Enum.KeyCode.RightControl
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local Terrain = Workspace:FindFirstChildOfClass("Terrain")
+
+local orig = setmetatable({}, { __mode = "k" })
+local hooked = setmetatable({}, { __mode = "k" })
+local rolls = setmetatable({}, { __mode = "k" })
+local skillTracked = setmetatable({}, { __mode = "k" })
+
+local boostOn, skillOn, npcOn, chestOn, locked = false, false, false, false, false
+local skillPct = 50
+local fontIdx = 1
+
+local function setProp(obj, prop, val, on)
+	pcall(function()
+		if on then
+			orig[obj] = orig[obj] or {}
+			if orig[obj][prop] == nil then
+				orig[obj][prop] = obj[prop]
+			end
+			obj[prop] = val
+		else
+			local o = orig[obj]
+			if o and o[prop] ~= nil then
+				obj[prop] = o[prop]
+			end
+		end
+	end)
+end
+
+local function sweep(fn)
+	task.spawn(function()
+		for i, o in ipairs(Workspace:GetDescendants()) do
+			pcall(fn, o)
+			if i % 1500 == 0 then
+				task.wait()
+			end
+		end
+	end)
+end
+
+local function isFx(o)
+	return o:IsA("ParticleEmitter") or o:IsA("Trail") or o:IsA("Beam") or o:IsA("Smoke") or o:IsA("Fire")
+		or o:IsA("Sparkles") or o:IsA("PointLight") or o:IsA("SpotLight") or o:IsA("SurfaceLight")
+		or o:IsA("Highlight") or o:IsA("Explosion")
+end
+
+local function killFx(o, on)
+	if o:IsA("ParticleEmitter") then
+		setProp(o, "Enabled", false, on)
+		setProp(o, "Rate", 0, on)
+		setProp(o, "Lifetime", NumberRange.new(0), on)
+	elseif o:IsA("Explosion") then
+		setProp(o, "Visible", false, on)
+	else
+		setProp(o, "Enabled", false, on)
+	end
+end
+
+local function boostObj(o, on)
+	if o:IsA("BasePart") then
+		setProp(o, "Material", Enum.Material.SmoothPlastic, on)
+		setProp(o, "Reflectance", 0, on)
+		setProp(o, "CastShadow", false, on)
+		if o:IsA("MeshPart") then
+			setProp(o, "RenderFidelity", Enum.RenderFidelity.Performance, on)
+		end
+	elseif isFx(o) then
+		killFx(o, on)
+	elseif o:IsA("Decal") or o:IsA("Texture") then
+		setProp(o, "Transparency", 1, on)
+	end
+end
+
+local function boostGlobal(on)
+	setProp(Lighting, "GlobalShadows", false, on)
+	setProp(Lighting, "ShadowSoftness", 0, on)
+	setProp(Lighting, "EnvironmentDiffuseScale", 0, on)
+	setProp(Lighting, "EnvironmentSpecularScale", 0, on)
+	for _, v in ipairs(Lighting:GetChildren()) do
+		if v:IsA("Atmosphere") then
+			setProp(v, "Density", 0, on)
+			setProp(v, "Haze", 0, on)
+		elseif v:IsA("BlurEffect") or v:IsA("SunRaysEffect") or v:IsA("ColorCorrectionEffect")
+			or v:IsA("BloomEffect") or v:IsA("DepthOfFieldEffect") then
+			setProp(v, "Enabled", false, on)
+		end
+	end
+	if Terrain then
+		setProp(Terrain, "WaterWaveSize", 0, on)
+		setProp(Terrain, "WaterWaveSpeed", 0, on)
+		setProp(Terrain, "WaterReflectance", 0, on)
+		setProp(Terrain, "WaterTransparency", 1, on)
+		setProp(Terrain, "Decoration", false, on)
+	end
+	pcall(function()
+		setProp(settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01, on)
+	end)
+end
+
+local function setBoost(on)
+	boostOn = on
+	boostGlobal(on)
+	sweep(function(o)
+		boostObj(o, on)
+	end)
+end
+
+local function inCharacter(o)
+	local m = o:FindFirstAncestorOfClass("Model")
+	while m do
+		if m:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		m = m.Parent and m.Parent:FindFirstAncestorOfClass("Model")
+	end
+	return false
+end
+
+local function skillKind(o)
+	if isFx(o) then
+		return "fx"
+	end
+	if o:IsA("BasePart") and not o:IsA("Terrain") and not o.CanCollide and not inCharacter(o) then
+		return "part"
+	end
+	return nil
+end
+
+local function applySkill(o)
+	local kind = skillTracked[o] or skillKind(o)
+	if not kind then
+		return
+	end
+	skillTracked[o] = kind
+	if rolls[o] == nil then
+		rolls[o] = math.random()
+	end
+	local hide = skillOn and rolls[o] < skillPct / 100
+	if kind == "part" then
+		setProp(o, "LocalTransparencyModifier", 1, hide)
+		setProp(o, "CastShadow", false, hide)
+	elseif hide or not boostOn then
+		killFx(o, hide)
+	end
+end
+
+local function reapplySkill()
+	for o in pairs(skillTracked) do
+		pcall(applySkill, o)
+	end
+end
+
+local function isNpc(m)
+	return m ~= nil and m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") ~= nil
+		and Players:GetPlayerFromCharacter(m) == nil
+end
+
+local function npcModelOf(o)
+	local m = o:FindFirstAncestorOfClass("Model")
+	while m do
+		if isNpc(m) then
+			return m
+		end
+		m = m.Parent and m.Parent:FindFirstAncestorOfClass("Model")
+	end
+	return nil
+end
+
+local function chestOf(o)
+	local a = o
+	for _ = 1, 8 do
+		if not a or a == Workspace then
+			return false
+		end
+		local n = a.Name:lower()
+		if n:find("chest", 1, true) or n:find("rương", 1, true) or n:find("treasure", 1, true) then
+			return true
+		end
+		a = a.Parent
+	end
+	return false
+end
+
+local function shouldStop(a)
+	return (npcOn and npcModelOf(a) ~= nil) or (chestOn and chestOf(a))
+end
+
+local function hookAnimator(a)
+	if hooked[a] or not shouldStop(a) then
+		return
+	end
+	hooked[a] = a.AnimationPlayed:Connect(function(track)
+		if shouldStop(a) then
+			track:Stop(0)
+		end
+	end)
+	for _, track in ipairs(a:GetPlayingAnimationTracks()) do
+		track:Stop(0)
+	end
+end
+
+local function npcObj(o, on)
+	if o:IsA("Animator") then
+		if on then
+			hookAnimator(o)
+		end
+	elseif o:IsA("Decal") and o.Parent and o.Parent.Name == "Head" and npcModelOf(o) then
+		setProp(o, "Transparency", 1, on)
+	end
+end
+
+local function chestObj(o, on)
+	if (isFx(o) or o:IsA("Animator")) and chestOf(o) then
+		if o:IsA("Animator") then
+			if on then
+				hookAnimator(o)
+			end
+		else
+			killFx(o, on)
+		end
+	end
+end
+
+local function setNpc(on)
+	npcOn = on
+	sweep(function(o)
+		npcObj(o, on)
+	end)
+end
+
+local function setChest(on)
+	chestOn = on
+	sweep(function(o)
+		chestObj(o, on)
+	end)
+end
+
+Workspace.DescendantAdded:Connect(function(o)
+	if not (boostOn or skillOn or npcOn or chestOn) then
+		return
+	end
+	task.defer(function()
+		if boostOn then
+			pcall(boostObj, o, true)
+		end
+		if skillOn then
+			pcall(applySkill, o)
+		end
+		if npcOn then
+			pcall(npcObj, o, true)
+		end
+		if chestOn then
+			pcall(chestObj, o, true)
+		end
+	end)
+end)
+
+task.spawn(function()
+	local t = 0
+	while true do
+		task.wait(1)
+		if boostOn then
+			boostGlobal(true)
+		end
+		if boostOn or npcOn or chestOn then
+			t = t + 1
+			if t >= 15 then
+				t = 0
+				sweep(function(o)
+					if boostOn then
+						boostObj(o, true)
+					end
+					if npcOn then
+						npcObj(o, true)
+					end
+					if chestOn then
+						chestObj(o, true)
+					end
+				end)
+			end
+		end
+	end
+end)
+
+local GREEN = Color3.fromRGB(80, 220, 120)
+local YELLOW = Color3.fromRGB(240, 200, 60)
+local RED = Color3.fromRGB(230, 70, 70)
+local WHITE = Color3.new(1, 1, 1)
+local BG = Color3.fromRGB(25, 25, 30)
+local BTN = Color3.fromRGB(55, 55, 65)
+local BLUE = Color3.fromRGB(60, 90, 200)
+local ON = Color3.fromRGB(40, 140, 80)
+
+local function hex(c)
+	return string.format("rgb(%d,%d,%d)", c.R * 255, c.G * 255, c.B * 255)
+end
+
+local function fpsColor(f)
+	if f >= 50 then
+		return GREEN
+	elseif f >= 30 then
+		return YELLOW
+	end
+	return RED
+end
+
+local function pingColor(p)
+	if p <= 100 then
+		return GREEN
+	elseif p <= 200 then
+		return YELLOW
+	end
+	return RED
+end
+
+local function getPing()
+	local ok, v = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	if ok and v then
+		return math.floor(v + 0.5)
+	end
+	return math.floor(player:GetNetworkPing() * 2000)
+end
+
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+
+local function round(o, r)
+	mk("UICorner", { CornerRadius = UDim.new(0, r) }, o)
+	return o
+end
+
+local gui = mk("ScreenGui", { Name = "FPS01", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999 }, playerGui)
+
+local FONTS = {
+	{ name = "Gốc" },
+	{ name = "Tròn", font = Enum.Font.FredokaOne },
+	{ name = "Gotham đậm", font = Enum.Font.GothamBold },
+	{ name = "Bangers", font = Enum.Font.Bangers },
+	{ name = "Chảy", font = Enum.Font.Creepster },
+	{ name = "Luckiest Guy", font = Enum.Font.LuckiestGuy },
+}
+
+local function applyFont(o)
+	if (o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox")) and not o:IsDescendantOf(gui) then
+		local f = FONTS[fontIdx].font
+		setProp(o, "Font", f, f ~= nil)
+	end
+end
+
+local function refreshFonts()
+	for _, o in ipairs(playerGui:GetDescendants()) do
+		pcall(applyFont, o)
+	end
+end
+
+playerGui.DescendantAdded:Connect(function(o)
+	if fontIdx > 1 then
+		task.defer(pcall, applyFont, o)
+	end
+end)
+
+local hud = round(mk("TextLabel", {
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -10, 0, 4),
+	Size = UDim2.fromOffset(165, 20),
+	BackgroundColor3 = Color3.new(0, 0, 0),
+	BackgroundTransparency = 0.45,
+	BorderSizePixel = 0,
+	RichText = true,
+	Text = "",
+	TextColor3 = WHITE,
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+}, gui), 6)
+
+local menu = round(mk("Frame", {
+	Size = UDim2.fromOffset(230, 300),
+	Position = UDim2.fromOffset(20, 70),
+	BackgroundColor3 = BG,
+	BorderSizePixel = 0,
+}, gui), 10)
+
+local square = round(mk("TextButton", {
+	Size = UDim2.fromOffset(46, 46),
+	Position = menu.Position,
+	BackgroundColor3 = BG,
+	Text = "FPS",
+	TextColor3 = GREEN,
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	Visible = false,
+}, gui), 10)
+
+local titleBar = round(mk("Frame", {
+	Size = UDim2.new(1, 0, 0, 34),
+	BackgroundColor3 = Color3.fromRGB(40, 40, 48),
+	BorderSizePixel = 0,
+}, menu), 10)
+
+local title = mk("TextLabel", {
+	Size = UDim2.new(1, -44, 1, 0),
+	Position = UDim2.fromOffset(12, 0),
+	BackgroundTransparency = 1,
+	Text = "FPS0.1",
+	TextColor3 = WHITE,
+	Font = Enum.Font.GothamBold,
+	TextSize = 15,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+
+local closeBtn = round(mk("TextButton", {
+	Size = UDim2.fromOffset(28, 24),
+	Position = UDim2.new(1, -34, 0, 5),
+	BackgroundColor3 = Color3.fromRGB(200, 70, 70),
+	Text = "–",
+	TextColor3 = WHITE,
+	Font = Enum.Font.GothamBold,
+	TextSize = 16,
+}, titleBar), 6)
+
+local body = mk("ScrollingFrame", {
+	Position = UDim2.fromOffset(0, 38),
+	Size = UDim2.new(1, 0, 1, -42),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 4,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, menu)
+
+mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 12), PaddingBottom = UDim.new(0, 8) }, body)
+
+local function label(text, order)
+	return mk("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 16),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = Color3.fromRGB(170, 170, 180),
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = order,
+	}, body)
+end
+
+local function button(text, order, cb)
+	local b = round(mk("TextButton", {
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundColor3 = BTN,
+		Text = text,
+		TextColor3 = WHITE,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		LayoutOrder = order,
+	}, body), 6)
+	b.Activated:Connect(function()
+		if not locked then
+			cb(b)
+		end
+	end)
+	return b
+end
+
+local function toggle(name, order, get, set)
+	local b
+	local function refresh()
+		b.Text = name .. ":  " .. (get() and "BẬT" or "TẮT")
+		b.BackgroundColor3 = get() and ON or BLUE
+	end
+	b = button(name, order, function()
+		set(not get())
+		refresh()
+	end)
+	refresh()
+end
+
+local function stepper(order, text, get, step)
+	local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = order }, body)
+	local lab = mk("TextLabel", {
+		Size = UDim2.new(1, -92, 1, 0),
+		Position = UDim2.fromOffset(46, 0),
+		BackgroundTransparency = 1,
+		TextColor3 = WHITE,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+	}, row)
+	local function refresh()
+		lab.Text = text .. ": " .. get() .. "%"
+	end
+	local function small(txt, pos, d)
+		local b = round(mk("TextButton", {
+			Size = UDim2.fromOffset(40, 28),
+			Position = pos,
+			BackgroundColor3 = BTN,
+			Text = txt,
+			TextColor3 = WHITE,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+		}, row), 6)
+		b.Activated:Connect(function()
+			if not locked then
+				step(d)
+				refresh()
+			end
+		end)
+	end
+	small("–10%", UDim2.fromOffset(0, 0), -10)
+	small("+10%", UDim2.new(1, -40, 0, 0), 10)
+	refresh()
+end
+
+label("Tối ưu chung", 1)
+toggle("TỐI ƯU FPS", 2, function() return boostOn end, setBoost)
+
+label("Chiêu thức", 3)
+toggle("GIẢM HIỆU ỨNG CHIÊU", 4, function() return skillOn end, function(v)
+	skillOn = v
+	reapplySkill()
+end)
+stepper(5, "Giảm chiêu", function() return skillPct end, function(d)
+	skillPct = math.clamp(skillPct + d, 0, 100)
+	reapplySkill()
+end)
+
+label("NPC và rương", 6)
+toggle("NPC NHẸ (mặt + hoạt ảnh)", 7, function() return npcOn end, setNpc)
+toggle("GIẢM HIỆU ỨNG RƯƠNG", 8, function() return chestOn end, setChest)
+
+label("Phông chữ giao diện game", 9)
+button("Phông: " .. FONTS[1].name, 10, function(b)
+	fontIdx = fontIdx % #FONTS + 1
+	b.Text = "Phông: " .. FONTS[fontIdx].name
+	refreshFonts()
+end)
+
+label("RightShift: mở/thu  |  RightControl: khóa", 11)
+
+local frames, acc = 0, 0
+RunService.RenderStepped:Connect(function(dt)
+	frames = frames + 1
+	acc = acc + dt
+	if acc >= 0.5 then
+		local fps = math.floor(frames / acc + 0.5)
+		local ping = getPing()
+		frames, acc = 0, 0
+		hud.Text = string.format(
+			'<font color="%s">FPS %d</font>  |  <font color="%s">Ping %dms</font>',
+			hex(fpsColor(fps)), fps, hex(pingColor(ping)), ping
+		)
+	end
+end)
+
+local function makeDraggable(handle, target, onTap)
+	local dragging, startInput, startPos, moved
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			startInput = input.Position
+			startPos = target.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			if d.Magnitude > 5 then
+				moved = true
+			end
+			if moved and not locked then
+				target.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+			end
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			if not moved and onTap then
+				onTap()
+			end
+		end
+	end)
+end
+
+local function openMenu()
+	menu.Position = square.Position
+	square.Visible = false
+	menu.Visible = true
+end
+
+local function closeMenu()
+	square.Position = menu.Position
+	menu.Visible = false
+	square.Visible = true
+end
+
+local function refreshLock()
+	title.Text = locked and "FPS0.1 [KHÓA]" or "FPS0.1"
+	square.TextColor3 = locked and RED or GREEN
+end
+
+makeDraggable(titleBar, menu)
+makeDraggable(square, square, openMenu)
+closeBtn.Activated:Connect(closeMenu)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then
+		return
+	end
+	if input.KeyCode == TOGGLE_KEY then
+		if menu.Visible then
+			closeMenu()
+		else
+			openMenu()
+		end
+	elseif input.KeyCode == LOCK_KEY then
+		locked = not locked
+		refreshLock()
+	end
+end)
+
+print("FPS0.1: đã tải đủ code")
