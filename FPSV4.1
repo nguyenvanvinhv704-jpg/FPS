@@ -1,0 +1,1451 @@
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+local TweenService = game:GetService("TweenService")
+
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+local LOCK_KEY = Enum.KeyCode.RightControl
+local AUTO_START = true
+local UPDATE_TITLE = "FPS0.4 • Cập nhật mới nhất (V4.1)"
+local UPDATE_LINES = {
+	"• Xe 3D xoay 360° lúc mở script",
+	"• FPS TỐI ĐA: đất + nhân vật màu xám",
+	"• Tự giảm khi tụt FPS, bớt giật định kỳ",
+	"• NPC nhẹ, ẩn xa, rương, người chơi khác",
+}
+
+local function main()
+	local player = Players.LocalPlayer
+	local playerGui = player:WaitForChild("PlayerGui")
+	if not game:IsLoaded() then
+		game.Loaded:Wait()
+	end
+	if _G.FPS04_STOP then
+		pcall(_G.FPS04_STOP)
+	end
+	local running = true
+	local conns = {}
+	local uiConns = {}
+	_G.FPS04_STOP = function()
+		running = false
+		for _, c in ipairs(conns) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		for _, c in ipairs(uiConns) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		local g = playerGui:FindFirstChild("FPS04")
+		if g then
+			g:Destroy()
+		end
+	end
+	local function listen(signal, fn)
+		conns[#conns + 1] = signal:Connect(fn)
+	end
+	local function uiListen(signal, fn)
+		uiConns[#uiConns + 1] = signal:Connect(fn)
+	end
+
+	local Terrain = Workspace:FindFirstChildOfClass("Terrain")
+
+	local orig = setmetatable({}, { __mode = "k" })
+	local hooked = setmetatable({}, { __mode = "k" })
+	local rolls = setmetatable({}, { __mode = "k" })
+	local skillTracked = setmetatable({}, { __mode = "k" })
+	local npcModels = setmetatable({}, { __mode = "k" })
+	local npcFar = setmetatable({}, { __mode = "k" })
+	local necks = setmetatable({}, { __mode = "k" })
+
+	local boostOn, skillOn, npcOn, chestOn, locked = false, false, false, false, false
+	local othersOn, npcHide = false, false
+	local maxOn = false
+	local autoOn, autoActive, curFps, curPing = false, false, 60, 0
+	local skillPct = 50
+	local npcRange = 150
+	local fontIdx = 1
+
+	local function setProp(obj, prop, val, on)
+		pcall(function()
+			if on then
+				orig[obj] = orig[obj] or {}
+				if orig[obj][prop] == nil then
+					orig[obj][prop] = obj[prop]
+				end
+				obj[prop] = val
+			else
+				local o = orig[obj]
+				if o and o[prop] ~= nil then
+					obj[prop] = o[prop]
+				end
+			end
+		end)
+	end
+
+	local function sweep(fn, onDone)
+		task.spawn(function()
+			local stack = { Workspace }
+			local t0 = os.clock()
+			while #stack > 0 and running do
+				local inst = table.remove(stack)
+				pcall(fn, inst)
+				for _, c in ipairs(inst:GetChildren()) do
+					stack[#stack + 1] = c
+				end
+				if os.clock() - t0 > 0.002 then
+					task.wait()
+					t0 = os.clock()
+				end
+			end
+			if onDone then
+				onDone()
+			end
+		end)
+	end
+
+	local function isFx(o)
+		return o:IsA("ParticleEmitter") or o:IsA("Trail") or o:IsA("Beam") or o:IsA("Smoke") or o:IsA("Fire")
+			or o:IsA("Sparkles") or o:IsA("PointLight") or o:IsA("SpotLight") or o:IsA("SurfaceLight")
+			or o:IsA("Highlight") or o:IsA("Explosion")
+	end
+
+	local function killFx(o, on)
+		if o:IsA("ParticleEmitter") then
+			setProp(o, "Enabled", false, on)
+			setProp(o, "Rate", 0, on)
+			setProp(o, "Lifetime", NumberRange.new(0), on)
+		elseif o:IsA("Explosion") then
+			setProp(o, "Visible", false, on)
+		else
+			setProp(o, "Enabled", false, on)
+		end
+	end
+
+	local function boostObj(o, on)
+		if o:IsA("BasePart") then
+			setProp(o, "Material", Enum.Material.SmoothPlastic, on)
+			setProp(o, "Reflectance", 0, on)
+			setProp(o, "CastShadow", false, on)
+			if o:IsA("MeshPart") then
+				setProp(o, "RenderFidelity", Enum.RenderFidelity.Performance, on)
+			end
+		elseif isFx(o) then
+			killFx(o, on)
+		elseif o:IsA("Decal") or o:IsA("Texture") then
+			setProp(o, "Transparency", 1, on)
+		elseif o:IsA("SurfaceAppearance") then
+			setProp(o, "NormalMap", "", on)
+			setProp(o, "MetalnessMap", "", on)
+			setProp(o, "RoughnessMap", "", on)
+		end
+	end
+
+	local function boostGlobal(on)
+		setProp(Lighting, "GlobalShadows", false, on)
+		setProp(Lighting, "ShadowSoftness", 0, on)
+		setProp(Lighting, "EnvironmentDiffuseScale", 0, on)
+		setProp(Lighting, "EnvironmentSpecularScale", 0, on)
+		for _, v in ipairs(Lighting:GetChildren()) do
+			if v:IsA("Atmosphere") then
+				setProp(v, "Density", 0, on)
+				setProp(v, "Haze", 0, on)
+			elseif v:IsA("BlurEffect") or v:IsA("SunRaysEffect") or v:IsA("ColorCorrectionEffect")
+				or v:IsA("BloomEffect") or v:IsA("DepthOfFieldEffect") then
+				setProp(v, "Enabled", false, on)
+			end
+		end
+		if Terrain then
+			setProp(Terrain, "WaterWaveSize", 0, on)
+			setProp(Terrain, "WaterWaveSpeed", 0, on)
+			setProp(Terrain, "WaterReflectance", 0, on)
+			setProp(Terrain, "WaterTransparency", 1, on)
+			setProp(Terrain, "Decoration", false, on)
+		end
+		pcall(function()
+			local r = settings().Rendering
+			setProp(r, "QualityLevel", Enum.QualityLevel.Level01, on)
+			setProp(r, "MeshPartDetailLevel", Enum.MeshPartDetailLevel.Level04, on)
+		end)
+	end
+
+	local function setBoost(on)
+		boostOn = on
+		boostGlobal(on)
+		sweep(function(o)
+			boostObj(o, on)
+		end)
+	end
+
+	local function inCharacter(o)
+		local m = o:FindFirstAncestorOfClass("Model")
+		while m do
+			if m:FindFirstChildOfClass("Humanoid") then
+				return true
+			end
+			m = m.Parent and m.Parent:FindFirstAncestorOfClass("Model")
+		end
+		return false
+	end
+
+	local function skillKind(o)
+		if isFx(o) then
+			return "fx"
+		end
+		if o:IsA("BasePart") and not o:IsA("Terrain") and not o.CanCollide and not inCharacter(o) then
+			return "part"
+		end
+		return nil
+	end
+
+	local function applySkill(o)
+		local kind = skillTracked[o] or skillKind(o)
+		if not kind then
+			return
+		end
+		skillTracked[o] = kind
+		if rolls[o] == nil then
+			rolls[o] = math.random()
+		end
+		local hide = skillOn and rolls[o] < skillPct / 100
+		if kind == "part" then
+			setProp(o, "LocalTransparencyModifier", 1, hide)
+			setProp(o, "CastShadow", false, hide)
+		elseif hide or not boostOn then
+			killFx(o, hide)
+		end
+	end
+
+	local function reapplySkill()
+		for o in pairs(skillTracked) do
+			pcall(applySkill, o)
+		end
+	end
+
+	local GRAY_GROUND = Color3.fromRGB(105, 105, 110)
+	local GRAY_CHAR = Color3.fromRGB(150, 150, 155)
+	local TERRAIN_NAMES = {
+		"Grass", "Sand", "Rock", "Mud", "Ground", "Slate", "Concrete", "Brick", "Snow", "Ice", "Basalt",
+		"LeafyGrass", "Limestone", "Pavement", "Sandstone", "CrackedLava", "Glacier", "Asphalt", "Cobblestone", "Salt",
+	}
+	local terrainOrig = {}
+
+	local function setTerrainGray(on)
+		if not Terrain then
+			return
+		end
+		for _, name in ipairs(TERRAIN_NAMES) do
+			pcall(function()
+				local m = Enum.Material[name]
+				if on then
+					if not terrainOrig[name] then
+						terrainOrig[name] = Terrain:GetMaterialColor(m)
+					end
+					Terrain:SetMaterialColor(m, GRAY_GROUND)
+				elseif terrainOrig[name] then
+					Terrain:SetMaterialColor(m, terrainOrig[name])
+				end
+			end)
+		end
+	end
+
+	local function maxObj(o, on)
+		if o:IsA("BasePart") then
+			if o:IsA("Terrain") then
+				return
+			end
+			if o.Size.Y <= 20 and o.Size.X * o.Size.Z >= 1500 then
+				setProp(o, "Color", GRAY_GROUND, on)
+			elseif inCharacter(o) then
+				setProp(o, "Color", GRAY_CHAR, on)
+			end
+			if o:IsA("MeshPart") then
+				setProp(o, "TextureID", "", on)
+			end
+		elseif o:IsA("SpecialMesh") then
+			setProp(o, "TextureId", "", on)
+		elseif o:IsA("SurfaceAppearance") then
+			setProp(o, "ColorMap", "", on)
+		end
+	end
+
+	local function setMax(on)
+		maxOn = on
+		if on and not boostOn then
+			setBoost(true)
+		end
+		setTerrainGray(on)
+		sweep(function(o)
+			maxObj(o, on)
+		end)
+	end
+
+	local function isNpc(m)
+		return m ~= nil and m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") ~= nil
+			and Players:GetPlayerFromCharacter(m) == nil
+	end
+  	local function npcModelOf(o)
+		local m = o:FindFirstAncestorOfClass("Model")
+		while m do
+			if isNpc(m) then
+				return m
+			end
+			m = m.Parent and m.Parent:FindFirstAncestorOfClass("Model")
+		end
+		return nil
+	end
+
+	local function chestOf(o)
+		local a = o
+		for _ = 1, 8 do
+			if not a or a == Workspace then
+				return false
+			end
+			local n = a.Name:lower()
+			if n:find("chest", 1, true) or n:find("rương", 1, true) or n:find("treasure", 1, true) then
+				return true
+			end
+			a = a.Parent
+		end
+		return false
+	end
+
+	local function shouldStop(a)
+		return (npcOn and npcModelOf(a) ~= nil) or (chestOn and chestOf(a))
+	end
+
+	local function hookAnimator(a)
+		if hooked[a] or not shouldStop(a) then
+			return
+		end
+		hooked[a] = a.AnimationPlayed:Connect(function(track)
+			if shouldStop(a) then
+				track:Stop(0)
+			end
+		end)
+		for _, track in ipairs(a:GetPlayingAnimationTracks()) do
+			track:Stop(0)
+		end
+	end
+
+	local function setNpcHidden(m, hide)
+		for _, p in ipairs(m:GetDescendants()) do
+			if p:IsA("BasePart") then
+				local acc = p.Parent and p.Parent:IsA("Accessory")
+				setProp(p, "LocalTransparencyModifier", 1, hide or (acc and npcOn))
+			end
+		end
+	end
+
+	local function otherCharOf(o)
+		local m = o:FindFirstAncestorOfClass("Model")
+		while m do
+			local p = Players:GetPlayerFromCharacter(m)
+			if p then
+				if p ~= player then
+					return m
+				end
+				return nil
+			end
+			m = m.Parent and m.Parent:FindFirstAncestorOfClass("Model")
+		end
+		return nil
+	end
+
+	local function liteObj(o, on, ownerFn)
+		if o:IsA("Decal") and o.Parent and o.Parent.Name == "Head" and ownerFn(o) then
+			setProp(o, "Transparency", 1, on)
+		elseif o:IsA("BasePart") and o.Parent and o.Parent:IsA("Accessory") and ownerFn(o) then
+			setProp(o, "LocalTransparencyModifier", 1, on)
+		elseif o:IsA("Shirt") and ownerFn(o) then
+			setProp(o, "ShirtTemplate", "", on)
+		elseif o:IsA("Pants") and ownerFn(o) then
+			setProp(o, "PantsTemplate", "", on)
+		elseif o:IsA("ShirtGraphic") and ownerFn(o) then
+			setProp(o, "Graphic", "", on)
+		elseif isFx(o) and ownerFn(o) then
+			killFx(o, on)
+		end
+	end
+
+	local function npcObj(o, on)
+		if o:IsA("Animator") then
+			if on then
+				hookAnimator(o)
+			end
+		elseif o:IsA("Humanoid") then
+			local m = o.Parent
+			if isNpc(m) then
+				if on then
+					npcModels[m] = true
+				end
+				setProp(o, "EvaluateStateMachine", false, on)
+				setProp(o, "DisplayDistanceType", Enum.HumanoidDisplayDistanceType.None, on)
+				setProp(o, "AutoRotate", false, on)
+			end
+		elseif o:IsA("Motor6D") and o.Name == "Neck" then
+			if on and not necks[o] and npcModelOf(o) then
+				local saved = o.C0
+				necks[o] = o:GetPropertyChangedSignal("C0"):Connect(function()
+					if npcOn and o.C0 ~= saved then
+						o.C0 = saved
+					end
+				end)
+			end
+		else
+			liteObj(o, on, npcModelOf)
+		end
+	end
+
+	local function othersObj(o, on)
+		liteObj(o, on, otherCharOf)
+	end
+
+	local function chestObj(o, on)
+		if (isFx(o) or o:IsA("Animator")) and chestOf(o) then
+			if o:IsA("Animator") then
+				if on then
+					hookAnimator(o)
+				end
+			else
+				killFx(o, on)
+			end
+		end
+	end
+
+	local function setNpc(on)
+		npcOn = on
+		sweep(function(o)
+			npcObj(o, on)
+		end)
+		if not on then
+			for m in pairs(npcFar) do
+				if npcFar[m] then
+					setNpcHidden(m, false)
+				end
+				npcFar[m] = nil
+			end
+		end
+	end
+
+	local function setChest(on)
+		chestOn = on
+		sweep(function(o)
+			chestObj(o, on)
+		end)
+	end
+
+	local function setOthers(on)
+		othersOn = on
+		sweep(function(o)
+			othersObj(o, on)
+		end)
+	end
+
+	local function processObj(o)
+		if boostOn then
+			pcall(boostObj, o, true)
+		end
+		if skillOn then
+			pcall(applySkill, o)
+		end
+		if npcOn then
+			pcall(npcObj, o, true)
+		end
+		if chestOn then
+			pcall(chestObj, o, true)
+		end
+		if othersOn then
+			pcall(othersObj, o, true)
+		end
+		if maxOn then
+			pcall(maxObj, o, true)
+		end
+	end
+
+	local queue, qHead, qTail = {}, 1, 0
+	local cullT = 0
+
+	listen(Workspace.DescendantAdded, function(o)
+		if boostOn or skillOn or npcOn or chestOn or othersOn or maxOn then
+			qTail = qTail + 1
+			queue[qTail] = o
+		end
+	end)
+
+	listen(RunService.Heartbeat, function(dt)
+		local t0 = os.clock()
+		while qHead <= qTail and os.clock() - t0 < 0.002 do
+			local o = queue[qHead]
+			queue[qHead] = nil
+			qHead = qHead + 1
+			processObj(o)
+		end
+		if qHead > qTail then
+			qHead, qTail = 1, 0
+		end
+		cullT = cullT + dt
+		if npcOn and cullT >= 0.5 then
+			cullT = 0
+			local cam = Workspace.CurrentCamera
+			if cam then
+				local cp = cam.CFrame.Position
+				for m in pairs(npcModels) do
+					if m.Parent == nil then
+						npcModels[m] = nil
+						npcFar[m] = nil
+					else
+						local ok, pivot = pcall(m.GetPivot, m)
+						if ok then
+							local far = npcHide or (pivot.Position - cp).Magnitude > npcRange
+							if (npcFar[m] or false) ~= far then
+								npcFar[m] = far
+								setNpcHidden(m, far)
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+
+	task.spawn(function()
+		local t, busy = 0, false
+		while running do
+			task.wait(1)
+			if boostOn then
+				boostGlobal(true)
+			end
+			if boostOn or npcOn or chestOn or othersOn or maxOn then
+				t = t + 1
+				if t >= 90 and not busy then
+					t = 0
+					busy = true
+					sweep(processObj, function()
+						busy = false
+					end)
+				end
+			end
+		end
+	end)
+
+	local GREEN = Color3.fromRGB(80, 220, 120)
+	local YELLOW = Color3.fromRGB(240, 200, 60)
+	local RED = Color3.fromRGB(230, 70, 70)
+	local WHITE = Color3.new(1, 1, 1)
+	local BG = Color3.fromRGB(25, 25, 30)
+	local BTN = Color3.fromRGB(55, 55, 65)
+	local BLUE = Color3.fromRGB(60, 90, 200)
+	local ON = Color3.fromRGB(40, 140, 80)
+
+	local function hex(c)
+		return string.format("rgb(%d,%d,%d)", c.R * 255, c.G * 255, c.B * 255)
+	end
+
+	local function fpsColor(f)
+		if f >= 50 then
+			return GREEN
+		elseif f >= 30 then
+			return YELLOW
+		end
+		return RED
+	end
+
+	local function pingColor(p)
+		if p <= 100 then
+			return GREEN
+		elseif p <= 200 then
+			return YELLOW
+		end
+		return RED
+	end
+
+	local function getPing()
+		local ok, v = pcall(function()
+			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		if ok and v then
+			return math.floor(v + 0.5)
+		end
+		return math.floor(player:GetNetworkPing() * 2000)
+	end
+  	local function mk(class, props, parent)
+		local o = Instance.new(class)
+		for k, v in pairs(props) do
+			o[k] = v
+		end
+		o.Parent = parent
+		return o
+	end
+
+	local function round(o, r)
+		mk("UICorner", { CornerRadius = UDim.new(0, r) }, o)
+		return o
+	end
+
+	local gui
+	local menuPos = UDim2.fromOffset(20, 70)
+	local menuOpen = true
+	local refreshers = {}
+
+	local function refreshAll()
+		for _, f in ipairs(refreshers) do
+			f()
+		end
+	end
+
+	local function clearUi()
+		for _, c in ipairs(uiConns) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		uiConns = {}
+	end
+
+	local FONTS = { { name = "Gốc" } }
+	for _, f in ipairs({
+		{ "Tròn", "FredokaOne" },
+		{ "Gotham đậm", "GothamBold" },
+		{ "Bangers", "Bangers" },
+		{ "Chảy", "Creepster" },
+		{ "Luckiest Guy", "LuckiestGuy" },
+	}) do
+		local ok, font = pcall(function()
+			return Enum.Font[f[2]]
+		end)
+		if ok and font then
+			FONTS[#FONTS + 1] = { name = f[1], font = font }
+		end
+	end
+
+	local function applyFont(o)
+		if (o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox")) and not o:IsDescendantOf(gui) then
+			local f = FONTS[fontIdx].font
+			setProp(o, "Font", f, f ~= nil)
+		end
+	end
+
+	local function refreshFonts()
+		task.spawn(function()
+			local t0 = os.clock()
+			for _, o in ipairs(playerGui:GetDescendants()) do
+				pcall(applyFont, o)
+				if os.clock() - t0 > 0.002 then
+					task.wait()
+					t0 = os.clock()
+				end
+			end
+		end)
+	end
+
+	listen(playerGui.DescendantAdded, function(o)
+		if fontIdx > 1 then
+			task.defer(pcall, applyFont, o)
+		end
+	end)
+
+	local function buildUI()
+		clearUi()
+		local old = playerGui:FindFirstChild("FPS04")
+		if old then
+			old:Destroy()
+		end
+		gui = mk("ScreenGui", { Name = "FPS04", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999 }, playerGui)
+		table.clear(refreshers)
+
+		local hud = round(mk("TextLabel", {
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -10, 0, 4),
+			Size = UDim2.fromOffset(165, 20),
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = 0.45,
+			BorderSizePixel = 0,
+			RichText = true,
+			Text = "",
+			TextColor3 = WHITE,
+			Font = Enum.Font.GothamBold,
+			TextSize = 12,
+		}, gui), 6)
+
+		local menu = round(mk("Frame", {
+			Size = UDim2.fromOffset(230, 300),
+			Position = menuPos,
+			BackgroundColor3 = BG,
+			BorderSizePixel = 0,
+		}, gui), 10)
+
+		local square = round(mk("TextButton", {
+			Size = UDim2.fromOffset(46, 46),
+			Position = menu.Position,
+			BackgroundColor3 = BG,
+			Text = "FPS",
+			TextColor3 = GREEN,
+			Font = Enum.Font.GothamBold,
+			TextSize = 14,
+			Visible = false,
+		}, gui), 10)
+
+		local titleBar = round(mk("Frame", {
+			Size = UDim2.new(1, 0, 0, 34),
+			BackgroundColor3 = Color3.fromRGB(40, 40, 48),
+			BorderSizePixel = 0,
+		}, menu), 10)
+
+		local title = mk("TextLabel", {
+			Size = UDim2.new(1, -44, 1, 0),
+			Position = UDim2.fromOffset(12, 0),
+			BackgroundTransparency = 1,
+			Text = "FPS0.4",
+			TextColor3 = WHITE,
+			Font = Enum.Font.GothamBold,
+			TextSize = 15,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, titleBar)
+
+		local closeBtn = round(mk("TextButton", {
+			Size = UDim2.fromOffset(28, 24),
+			Position = UDim2.new(1, -34, 0, 5),
+			BackgroundColor3 = Color3.fromRGB(200, 70, 70),
+			Text = "–",
+			TextColor3 = WHITE,
+			Font = Enum.Font.GothamBold,
+			TextSize = 16,
+		}, titleBar), 6)
+
+		local body = mk("ScrollingFrame", {
+			Position = UDim2.fromOffset(0, 38),
+			Size = UDim2.new(1, 0, 1, -42),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ScrollBarThickness = 4,
+			CanvasSize = UDim2.new(),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		}, menu)
+
+		mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+		mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 12), PaddingBottom = UDim.new(0, 8) }, body)
+
+		local function label(text, order)
+			return mk("TextLabel", {
+				Size = UDim2.new(1, 0, 0, 16),
+				BackgroundTransparency = 1,
+				Text = text,
+				TextColor3 = Color3.fromRGB(170, 170, 180),
+				Font = Enum.Font.Gotham,
+				TextSize = 12,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				LayoutOrder = order,
+			}, body)
+		end
+
+		local function button(text, order, cb)
+			local b = round(mk("TextButton", {
+				Size = UDim2.new(1, 0, 0, 32),
+				BackgroundColor3 = BTN,
+				Text = text,
+				TextColor3 = WHITE,
+				Font = Enum.Font.GothamBold,
+				TextSize = 12,
+				LayoutOrder = order,
+			}, body), 6)
+			b.Activated:Connect(function()
+				if not locked then
+					cb(b)
+				end
+			end)
+			return b
+		end
+
+		local function toggle(name, order, get, set)
+			local b
+			local function refresh()
+				b.Text = name .. ":  " .. (get() and "BẬT" or "TẮT")
+				b.BackgroundColor3 = get() and ON or BLUE
+			end
+			b = button(name, order, function()
+				set(not get())
+				refresh()
+			end)
+			refreshers[#refreshers + 1] = refresh
+			refresh()
+		end
+
+		local function stepper(order, text, get, step, unit, n)
+			local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = order }, body)
+			local lab = mk("TextLabel", {
+				Size = UDim2.new(1, -92, 1, 0),
+				Position = UDim2.fromOffset(46, 0),
+				BackgroundTransparency = 1,
+				TextColor3 = WHITE,
+				Font = Enum.Font.GothamBold,
+				TextSize = 12,
+			}, row)
+			local function refresh()
+				lab.Text = text .. ": " .. get() .. unit
+			end
+			local function small(txt, pos, d)
+				local b = round(mk("TextButton", {
+					Size = UDim2.fromOffset(40, 28),
+					Position = pos,
+					BackgroundColor3 = BTN,
+					Text = txt,
+					TextColor3 = WHITE,
+					Font = Enum.Font.GothamBold,
+					TextSize = 11,
+				}, row), 6)
+				b.Activated:Connect(function()
+					if not locked then
+						step(d)
+						refresh()
+					end
+				end)
+			end
+			small("–" .. n .. unit, UDim2.fromOffset(0, 0), -n)
+			small("+" .. n .. unit, UDim2.new(1, -40, 0, 0), n)
+			refreshers[#refreshers + 1] = refresh
+			refresh()
+		end
+
+		label("Tối ưu chung", 1)
+		toggle("TỐI ƯU FPS", 2, function() return boostOn end, setBoost)
+		toggle("TỰ GIẢM KHI TỤT FPS", 3, function() return autoOn end, function(v)
+			autoOn = v
+		end)
+		toggle("FPS TỐI ĐA (XÁM)", 4, function() return maxOn end, function(v)
+			setMax(v)
+			refreshAll()
+		end)
+
+		label("Chiêu thức", 5)
+		toggle("GIẢM HIỆU ỨNG CHIÊU", 6, function() return skillOn end, function(v)
+			skillOn = v
+			reapplySkill()
+		end)
+		stepper(7, "Giảm chiêu", function() return skillPct end, function(d)
+			skillPct = math.clamp(skillPct + d, 0, 100)
+			reapplySkill()
+		end, "%", 10)
+
+		label("NPC và rương", 8)
+		toggle("NPC NHẸ (mặt + hoạt ảnh)", 9, function() return npcOn end, setNpc)
+		stepper(10, "NPC ẩn khi xa", function() return npcRange end, function(d)
+			npcRange = math.clamp(npcRange + d, 50, 500)
+		end, "m", 25)
+		toggle("ẨN HẲN NPC", 11, function() return npcHide end, function(v)
+			npcHide = v
+		end)
+		toggle("GIẢM HIỆU ỨNG RƯƠNG", 12, function() return chestOn end, setChest)
+		toggle("NGƯỜI CHƠI KHÁC NHẸ", 13, function() return othersOn end, setOthers)
+
+		label("Phông chữ giao diện game", 14)
+		button("Phông: " .. FONTS[1].name, 15, function(b)
+			fontIdx = fontIdx % #FONTS + 1
+			b.Text = "Phông: " .. FONTS[fontIdx].name
+			refreshFonts()
+		end)
+
+		label("RightShift: mở/thu  |  RightControl: khóa", 16)
+
+		local frames, acc = 0, 0
+		uiListen(RunService.RenderStepped, function(dt)
+			frames = frames + 1
+			acc = acc + dt
+			if acc >= 0.5 then
+				local fps = math.floor(frames / acc + 0.5)
+				local ping = getPing()
+				curFps, curPing = fps, ping
+				frames, acc = 0, 0
+				hud.Text = string.format(
+					'<font color="%s">FPS %d</font>  |  <font color="%s">Ping %dms</font>',
+					hex(fpsColor(fps)), fps, hex(pingColor(ping)), ping
+				)
+			end
+		end)
+    		local function makeDraggable(handle, target, onTap)
+			local dragging, startInput, startPos, moved
+			handle.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+					dragging = true
+					moved = false
+					startInput = input.Position
+					startPos = target.Position
+				end
+			end)
+			uiListen(UserInputService.InputChanged, function(input)
+				if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+					local d = input.Position - startInput
+					if d.Magnitude > 5 then
+						moved = true
+					end
+					if moved and not locked then
+						target.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+						menuPos = target.Position
+					end
+				end
+			end)
+			uiListen(UserInputService.InputEnded, function(input)
+				if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+					dragging = false
+					if not moved and onTap then
+						onTap()
+					end
+				end
+			end)
+		end
+
+		local function openMenu()
+			menuOpen = true
+			menu.Position = square.Position
+			square.Visible = false
+			menu.Visible = true
+		end
+
+		local function closeMenu()
+			menuOpen = false
+			square.Position = menu.Position
+			menu.Visible = false
+			square.Visible = true
+		end
+
+		local function refreshLock()
+			title.Text = locked and "FPS0.4 [KHÓA]" or "FPS0.4"
+			square.TextColor3 = locked and RED or GREEN
+		end
+
+		makeDraggable(titleBar, menu)
+		makeDraggable(square, square, openMenu)
+		closeBtn.Activated:Connect(closeMenu)
+
+		square.Position = menuPos
+		menu.Visible = menuOpen
+		square.Visible = not menuOpen
+		refreshLock()
+
+		uiListen(UserInputService.InputBegan, function(input, processed)
+			if processed then
+				return
+			end
+			if input.KeyCode == TOGGLE_KEY then
+				if menu.Visible then
+					closeMenu()
+				else
+					openMenu()
+				end
+			elseif input.KeyCode == LOCK_KEY then
+				locked = not locked
+				refreshLock()
+			end
+		end)
+	end
+
+	buildUI()
+
+	local introDone = false
+
+	local function showUpdate()
+		local w = 300
+		if Workspace.CurrentCamera then
+			w = math.min(300, Workspace.CurrentCamera.ViewportSize.X - 20)
+		end
+		local h = 32 + #UPDATE_LINES * 17 + 8
+		local hidden = UDim2.new(0.5, 0, 0, -h - 10)
+		local f = round(mk("TextButton", {
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = hidden,
+			Size = UDim2.fromOffset(w, h),
+			BackgroundColor3 = Color3.fromRGB(20, 20, 26),
+			BackgroundTransparency = 0.08,
+			Text = "",
+			AutoButtonColor = false,
+		}, gui), 10)
+		mk("UIStroke", { Thickness = 1.5, Color = ON }, f)
+		mk("TextLabel", {
+			Size = UDim2.new(1, -16, 0, 24),
+			Position = UDim2.fromOffset(8, 4),
+			BackgroundTransparency = 1,
+			Text = UPDATE_TITLE,
+			TextColor3 = GREEN,
+			Font = Enum.Font.GothamBold,
+			TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, f)
+		mk("TextLabel", {
+			Size = UDim2.new(1, -16, 0, #UPDATE_LINES * 17),
+			Position = UDim2.fromOffset(8, 30),
+			BackgroundTransparency = 1,
+			Text = table.concat(UPDATE_LINES, "\n"),
+			TextColor3 = WHITE,
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			LineHeight = 1.3,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+		}, f)
+		local closed = false
+		local function close()
+			if closed then
+				return
+			end
+			closed = true
+			TweenService:Create(f, TweenInfo.new(0.3), { Position = hidden }):Play()
+			task.wait(0.35)
+			f:Destroy()
+		end
+		f.Activated:Connect(close)
+		TweenService:Create(f, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Position = UDim2.new(0.5, 0, 0, 42),
+		}):Play()
+		task.delay(9, close)
+	end
+
+	local function playIntro()
+		local vp = Vector2.new(800, 400)
+		if Workspace.CurrentCamera then
+			vp = Workspace.CurrentCamera.ViewportSize
+		end
+		local s = math.clamp(math.min(vp.X * 0.7 / 360, vp.Y * 0.55 / 150), 0.6, 2)
+		local th = math.max(2, math.floor(2 * s))
+		local CAR = Color3.fromRGB(200, 25, 45)
+		local SHINE = Color3.fromRGB(255, 70, 85)
+		local PALE = Color3.fromRGB(240, 240, 240)
+		local skipped = false
+		local marks, wheels = {}, {}
+
+		local ig = mk("ScreenGui", { Name = "FPS04Intro", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 1001 }, playerGui)
+		local bg = mk("TextButton", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor3 = Color3.fromRGB(8, 8, 12),
+			BackgroundTransparency = 1,
+			Text = "",
+			AutoButtonColor = false,
+		}, ig)
+		bg.Activated:Connect(function()
+			skipped = true
+		end)
+		TweenService:Create(bg, TweenInfo.new(0.3), { BackgroundTransparency = 0.05 }):Play()
+
+		local root = mk("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }, bg)
+		local panel = round(mk("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.45),
+			Size = UDim2.fromOffset(360 * s, 150 * s),
+			BackgroundColor3 = Color3.fromRGB(12, 12, 16),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+		}, root), math.floor(16 * s))
+		local panelStroke = mk("UIStroke", { Thickness = 1.5, Color = Color3.fromRGB(70, 70, 80), Transparency = 1 }, panel)
+		local canvas = mk("CanvasGroup", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(320 * s, 110 * s),
+			BackgroundTransparency = 1,
+		}, panel)
+		local fill = mk("CanvasGroup", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			GroupTransparency = 1,
+			ZIndex = 1,
+		}, canvas)
+
+		local function interp(pts, x)
+			for i = 1, #pts - 1 do
+				local p, q = pts[i], pts[i + 1]
+				if x >= p[1] and x <= q[1] then
+					return p[2] + (q[2] - p[2]) * (x - p[1]) / (q[1] - p[1])
+				end
+			end
+			return nil
+		end
+
+		local topPts = { { 10, 76 }, { 14, 62 }, { 72, 52 }, { 140, 38 }, { 172, 36 }, { 262, 59 }, { 308, 68 }, { 318, 79 } }
+		local winPts = { { 138, 55 }, { 155, 41 }, { 171, 38 }, { 232, 55 } }
+		local WHEELS = { { 70, 18 }, { 250, 17 } }
+
+		local function archPts(cx)
+			return { { cx - 25, 90 }, { cx - 22, 72 }, { cx - 10, 60 }, { cx + 10, 60 }, { cx + 22, 72 }, { cx + 25, 90 } }
+		end
+
+		local glow = mk("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(164 * s, 101 * s),
+			Size = UDim2.fromOffset(300 * s, 10 * s),
+			BackgroundColor3 = CAR,
+			BackgroundTransparency = 0.65,
+			BorderSizePixel = 0,
+			ZIndex = 0,
+		}, fill)
+		mk("UICorner", { CornerRadius = UDim.new(0.5, 0) }, glow)
+
+		for x = 10, 317, 3 do
+			local y = interp(topPts, x)
+			if y then
+				mk("Frame", {
+					Position = UDim2.fromOffset(x * s, y * s),
+					Size = UDim2.fromOffset(3.4 * s, (90 - y) * s),
+					BackgroundColor3 = CAR,
+					BorderSizePixel = 0,
+					ZIndex = 1,
+				}, fill)
+				mk("Frame", {
+					Position = UDim2.fromOffset(x * s, y * s),
+					Size = UDim2.fromOffset(3.4 * s, math.min(7, 90 - y) * s),
+					BackgroundColor3 = SHINE,
+					BackgroundTransparency = 0.35,
+					BorderSizePixel = 0,
+					ZIndex = 2,
+				}, fill)
+			end
+		end
+		for x = 140, 231, 3 do
+			local y = interp(winPts, x)
+			if y and 55 - y > 0 then
+				mk("Frame", {
+					Position = UDim2.fromOffset(x * s, y * s),
+					Size = UDim2.fromOffset(3.4 * s, (55 - y) * s),
+					BackgroundColor3 = Color3.fromRGB(28, 8, 14),
+					BorderSizePixel = 0,
+					ZIndex = 3,
+				}, fill)
+			end
+		end
+		for _, w in ipairs(WHEELS) do
+			local pts = archPts(w[1])
+			for x = pts[1][1], pts[#pts][1], 3 do
+				local y = interp(pts, x)
+				if y then
+					mk("Frame", {
+						Position = UDim2.fromOffset(x * s, y * s),
+						Size = UDim2.fromOffset(3.4 * s, (90 - y) * s),
+						BackgroundColor3 = Color3.fromRGB(10, 5, 8),
+						BorderSizePixel = 0,
+						ZIndex = 4,
+					}, fill)
+				end
+			end
+		end
+
+		local function line(x1, y1, x2, y2)
+			local dx, dy = (x2 - x1) * s, (y2 - y1) * s
+			local len = math.sqrt(dx * dx + dy * dy)
+			local f = mk("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromOffset(x1 * s, y1 * s),
+				Size = UDim2.fromOffset(0, th),
+				Rotation = math.deg(math.atan2(dy, dx)),
+				BackgroundColor3 = PALE,
+				BorderSizePixel = 0,
+				ZIndex = 4,
+			}, canvas)
+			marks[#marks + 1] = f
+			local d = skipped and 0.01 or math.clamp(len / (900 * s), 0.03, 0.12)
+			TweenService:Create(f, TweenInfo.new(d, Enum.EasingStyle.Linear), {
+				Position = UDim2.fromOffset(x1 * s + dx / 2, y1 * s + dy / 2),
+				Size = UDim2.fromOffset(len, th),
+			}):Play()
+			task.wait(d)
+		end
+
+		local function poly(pts)
+			for i = 1, #pts - 1 do
+				line(pts[i][1], pts[i][2], pts[i + 1][1], pts[i + 1][2])
+			end
+		end
+    		local function parallel(a, b)
+			local done = false
+			task.spawn(function()
+				b()
+				done = true
+			end)
+			a()
+			while not done do
+				task.wait()
+			end
+		end
+
+		local function circle(cx, cy, r, color)
+			local c = mk("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromOffset(cx * s, cy * s),
+				Size = UDim2.fromOffset(0, 0),
+				BackgroundColor3 = color,
+				BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+				ZIndex = 5,
+			}, canvas)
+			mk("UICorner", { CornerRadius = UDim.new(0.5, 0) }, c)
+			mk("UIStroke", { Thickness = th, Color = Color3.fromRGB(200, 200, 210) }, c)
+			wheels[#wheels + 1] = c
+			local d = skipped and 0.01 or 0.2
+			TweenService:Create(c, TweenInfo.new(d, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+				Size = UDim2.fromOffset(r * 2 * s, r * 2 * s),
+			}):Play()
+			task.wait(d)
+		end
+
+		parallel(function()
+			poly({ { 14, 90 }, { 10, 76 }, { 14, 62 }, { 72, 52 }, { 140, 38 }, { 172, 36 } })
+		end, function()
+			poly({ { 314, 90 }, { 318, 79 }, { 308, 68 }, { 262, 59 }, { 172, 36 } })
+		end)
+		parallel(function()
+			poly({ { 45, 90 }, { 14, 90 } })
+			poly(archPts(70))
+			poly({ { 138, 55 }, { 155, 41 }, { 171, 38 }, { 232, 55 }, { 138, 55 } })
+		end, function()
+			poly({ { 314, 90 }, { 275, 90 } })
+			poly(archPts(250))
+			poly({ { 225, 90 }, { 95, 90 } })
+		end)
+		poly({ { 104, 62 }, { 128, 58 }, { 128, 76 }, { 104, 72 }, { 104, 62 } })
+		poly({ { 272, 66 }, { 136, 64 } })
+		poly({ { 288, 66 }, { 312, 71 } })
+		poly({ { 300, 70 }, { 292, 76 } })
+		poly({ { 12, 68 }, { 34, 64 } })
+		circle(70, 82, 18, Color3.fromRGB(18, 18, 22))
+		circle(250, 82, 17, Color3.fromRGB(18, 18, 22))
+		circle(70, 82, 11, Color3.fromRGB(110, 110, 120))
+		circle(250, 82, 10, Color3.fromRGB(110, 110, 120))
+		circle(70, 82, 4, Color3.fromRGB(210, 210, 220))
+		circle(250, 82, 4, Color3.fromRGB(210, 210, 220))
+
+		if not skipped then
+			task.wait(0.1)
+		end
+
+		TweenService:Create(panel, TweenInfo.new(0.5), { BackgroundTransparency = 0.05 }):Play()
+		TweenService:Create(panelStroke, TweenInfo.new(0.5), { Transparency = 0 }):Play()
+		TweenService:Create(fill, TweenInfo.new(0.6), { GroupTransparency = 0 }):Play()
+		for _, f in ipairs(marks) do
+			TweenService:Create(f, TweenInfo.new(0.5), { BackgroundColor3 = SHINE }):Play()
+		end
+		for _, w in ipairs(wheels) do
+			TweenService:Create(w, TweenInfo.new(0.5), { BackgroundTransparency = 0 }):Play()
+		end
+
+		local cap = mk("TextLabel", {
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 0.45, 75 * s + 10),
+			Size = UDim2.fromOffset(200 * s, 24),
+			BackgroundTransparency = 1,
+			Text = "FPS0.4",
+			TextColor3 = Color3.fromRGB(160, 160, 170),
+			TextTransparency = 1,
+			Font = Enum.Font.GothamBold,
+			TextSize = math.floor(14 * s),
+		}, root)
+		TweenService:Create(cap, TweenInfo.new(0.5), { TextTransparency = 0 }):Play()
+
+		for _ = 1, 7 do
+			if skipped then
+				break
+			end
+			task.wait(0.1)
+		end
+
+		if not skipped then
+			local vf = mk("ViewportFrame", {
+				Size = UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				ImageTransparency = 1,
+				Ambient = Color3.fromRGB(150, 150, 160),
+				LightColor = Color3.fromRGB(255, 255, 255),
+				LightDirection = Vector3.new(-1, -1.2, -0.6),
+				ZIndex = 6,
+			}, panel)
+			local model = Instance.new("Model")
+			local dark = Color3.fromRGB(14, 14, 18)
+			local function part(size, cf, color, mat, shape)
+				local p = Instance.new("Part")
+				if shape then
+					p.Shape = shape
+				end
+				p.Size = size
+				p.CFrame = cf
+				p.Color = color
+				p.Material = mat or Enum.Material.SmoothPlastic
+				p.Anchored = true
+				p.CanCollide = false
+				p.Parent = model
+				return p
+			end
+			local body = part(Vector3.new(12, 1.1, 5), CFrame.new(0, 1.05, 0), CAR)
+			part(Vector3.new(4.8, 0.3, 4.6), CFrame.new(3.7, 1.7, 0) * CFrame.Angles(0, 0, math.rad(-9)), CAR)
+			part(Vector3.new(4.8, 0.3, 4.4), CFrame.new(-3.8, 1.8, 0) * CFrame.Angles(0, 0, math.rad(10)), CAR)
+			part(Vector3.new(3.4, 0.9, 3.6), CFrame.new(-0.2, 2.0, 0), CAR)
+			part(Vector3.new(3.4, 0.15, 3.4), CFrame.new(1.9, 2.1, 0) * CFrame.Angles(0, 0, math.rad(-35)), dark, Enum.Material.Glass)
+			part(Vector3.new(1.2, 0.15, 5.2), CFrame.new(6.0, 0.55, 0), dark)
+			part(Vector3.new(1.0, 0.2, 4.6), CFrame.new(-6.0, 0.6, 0), dark)
+			for _, sgn in ipairs({ 1, -1 }) do
+				part(Vector3.new(2.8, 0.5, 0.1), CFrame.new(-0.1, 2.1, sgn * 1.82), dark, Enum.Material.Glass)
+				part(Vector3.new(0.12, 0.25, 1.3), CFrame.new(6.02, 1.35, sgn * 1.3), Color3.new(1, 1, 1), Enum.Material.Neon)
+				part(Vector3.new(0.12, 0.25, 1.5), CFrame.new(-6.02, 1.35, sgn * 1.3), Color3.fromRGB(255, 30, 40), Enum.Material.Neon)
+				part(Vector3.new(1.6, 0.5, 0.12), CFrame.new(-2.2, 1.35, sgn * 2.52), dark)
+				for _, x in ipairs({ 3.9, -3.6 }) do
+					part(Vector3.new(0.9, 1.8, 1.8), CFrame.new(x, 0.9, sgn * 2.5) * CFrame.Angles(0, math.rad(90), 0), dark, Enum.Material.SmoothPlastic, Enum.PartType.Cylinder)
+					part(Vector3.new(0.95, 1.0, 1.0), CFrame.new(x, 0.9, sgn * 2.55) * CFrame.Angles(0, math.rad(90), 0), Color3.fromRGB(190, 190, 200), Enum.Material.Metal, Enum.PartType.Cylinder)
+				end
+			end
+			model.PrimaryPart = body
+			model.Parent = vf
+			local disc = part(Vector3.new(0.2, 16, 16), CFrame.new(0, -0.15, 0) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(30, 30, 38), Enum.Material.SmoothPlastic, Enum.PartType.Cylinder)
+			disc.Parent = vf
+
+			local cam = Instance.new("Camera")
+			cam.FieldOfView = 38
+			cam.CFrame = CFrame.lookAt(Vector3.new(0, 6, 22), Vector3.new(0, 1.2, 0))
+			cam.Parent = vf
+			vf.CurrentCamera = cam
+
+			local base = CFrame.new(0, 1.05, 0)
+			model:PivotTo(base * CFrame.Angles(0, math.rad(-30), 0))
+			TweenService:Create(canvas, TweenInfo.new(0.4), { GroupTransparency = 1 }):Play()
+			TweenService:Create(vf, TweenInfo.new(0.4), { ImageTransparency = 0 }):Play()
+
+			local t0 = os.clock()
+			while not skipped do
+				local a = (os.clock() - t0) / 3.2
+				if a >= 1 then
+					break
+				end
+				model:PivotTo(base * CFrame.Angles(0, math.rad(-30) + a * math.pi * 2, 0))
+				task.wait()
+			end
+			if not skipped then
+				task.wait(0.3)
+			end
+		end
+
+		TweenService:Create(root, TweenInfo.new(0.5), { GroupTransparency = 1 }):Play()
+		TweenService:Create(bg, TweenInfo.new(0.5), { BackgroundTransparency = 1 }):Play()
+		task.wait(0.55)
+		ig:Destroy()
+	end
+
+	task.spawn(function()
+		local ok, e = pcall(playIntro)
+		if not ok then
+			warn("FPS0.4 intro lỗi: " .. tostring(e))
+			local g = playerGui:FindFirstChild("FPS04Intro")
+			if g then
+				g:Destroy()
+			end
+		end
+		introDone = true
+		pcall(showUpdate)
+	end)
+
+	task.spawn(function()
+		while running do
+			task.wait(1)
+			if not gui or gui.Parent ~= playerGui then
+				pcall(buildUI)
+				refreshAll()
+			end
+		end
+	end)
+
+	local prevState
+	local function autoRevert()
+		autoActive = false
+		skillOn, skillPct, npcHide = prevState[2], prevState[3], prevState[5]
+		reapplySkill()
+		if not prevState[1] then
+			setBoost(false)
+		end
+		if not prevState[4] then
+			setNpc(false)
+		end
+		if not prevState[6] then
+			setChest(false)
+		end
+		if not prevState[7] then
+			setOthers(false)
+		end
+		pcall(refreshAll)
+	end
+
+	task.spawn(function()
+		local low, high = 0, 0
+		while running do
+			task.wait(1)
+			if autoOn then
+				if curFps < 25 then
+					low, high = low + 1, 0
+				elseif curFps >= 40 then
+					low, high = 0, high + 1
+				end
+				if low >= 3 and not autoActive then
+					autoActive = true
+					prevState = { boostOn, skillOn, skillPct, npcOn, npcHide, chestOn, othersOn }
+					skillOn, skillPct, npcHide = true, 100, true
+					reapplySkill()
+					if not boostOn then
+						setBoost(true)
+					end
+					if not npcOn then
+						setNpc(true)
+					end
+					if not chestOn then
+						setChest(true)
+					end
+					if not othersOn then
+						setOthers(true)
+					end
+					pcall(refreshAll)
+				elseif autoActive and high >= 10 then
+					autoRevert()
+				end
+			elseif autoActive then
+				autoRevert()
+			end
+		end
+	end)
+
+	if AUTO_START then
+		task.spawn(function()
+			if not game:IsLoaded() then
+				game.Loaded:Wait()
+			end
+			task.wait(1)
+			while not introDone do
+				task.wait(0.2)
+			end
+			boostOn, npcOn, chestOn = true, true, true
+			boostGlobal(true)
+			sweep(processObj)
+			refreshAll()
+		end)
+	end
+
+	print("FPS0.4: đã tải đủ code")
+end
+
+local ok, err = xpcall(main, function(e)
+	return tostring(e) .. "\n" .. debug.traceback()
+end)
+if not ok then
+	warn("FPS0.4 lỗi: " .. tostring(err))
+	pcall(function()
+		local g = Instance.new("ScreenGui")
+		g.Name = "FPS04Error"
+		g.ResetOnSpawn = false
+		g.DisplayOrder = 1000
+		g.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, -20, 0, 90)
+		l.Position = UDim2.fromOffset(10, 10)
+		l.BackgroundColor3 = Color3.fromRGB(120, 20, 20)
+		l.TextColor3 = Color3.new(1, 1, 1)
+		l.TextWrapped = true
+		l.TextSize = 13
+		l.Font = Enum.Font.Gotham
+		l.Text = "FPS0.4 bị lỗi: " .. string.sub(tostring(err), 1, 250)
+		l.Parent = g
+	end)
+end
