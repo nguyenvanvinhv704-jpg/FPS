@@ -1,0 +1,1486 @@
+local ENV = (getgenv and getgenv()) or _G
+if ENV.__LITE_MENU then pcall(ENV.__LITE_MENU) end
+
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local Lighting     = game:GetService("Lighting")
+local Stats        = game:GetService("Stats")
+local UIS          = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local LP           = Players.LocalPlayer
+
+local CONFIG = {
+    MenuKey = Enum.KeyCode.RightShift,
+    KeepNames = { Camera = true, Terrain = true, _WorldOrigin = true, Enemies = true, NPCs = true, Characters = true },
+    EffectFolders = { "_WorldOrigin", "Effects", "Effect", "VFX", "FX" },
+    EffectIgnore = { Locations = true, EnemySpawns = true, PlayerSpawns = true, SafeZones = true },
+}
+
+local conns = {}
+local function connect(sig, fn)
+    local c = sig:Connect(fn)
+    conns[#conns + 1] = c
+    return c
+end
+local function clearBag(b)
+    for _, c in ipairs(b) do pcall(function() c:Disconnect() end) end
+    table.clear(b)
+end
+
+local function makeStore()
+    local s = { data = setmetatable({}, { __mode = "k" }) }
+    function s.set(inst, prop, val)
+        local ok, cur = pcall(function() return inst[prop] end)
+        if not ok or cur == val then return end
+        local t = s.data[inst]
+        if not t then t = {}; s.data[inst] = t end
+        if t[prop] == nil then t[prop] = cur end
+        pcall(function() inst[prop] = val end)
+    end
+    function s.restore()
+        for inst, t in pairs(s.data) do
+            for p, v in pairs(t) do pcall(function() inst[p] = v end) end
+        end
+        s.data = setmetatable({}, { __mode = "k" })
+    end
+    return s
+end
+
+local function getHRP()
+    local ch = LP.Character
+    return ch and ch:FindFirstChild("HumanoidRootPart"), ch and ch:FindFirstChildOfClass("Humanoid")
+end
+
+local function isPlayerChar(m)
+    if m == LP.Character then return true end
+    if Players:GetPlayerFromCharacter(m) then return true end
+    local p = Players:FindFirstChild(m.Name)
+    return p ~= nil and p:IsA("Player")
+end
+
+local function isPlayerModel(inst)
+    local m = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
+    while m do
+        if isPlayerChar(m) then return true end
+        m = m:FindFirstAncestorOfClass("Model")
+    end
+    return false
+end
+
+local mapParts = setmetatable({}, { __mode = "k" })
+local mapBag, mapRun, mapCount = {}, false, 0
+
+local function canTouch(inst)
+    if CONFIG.KeepNames[inst.Name] then return false end
+    if inst:IsA("Terrain") or inst:IsA("Camera") then return false end
+    if not (inst:IsA("BasePart") or inst:IsA("Model") or inst:IsA("Folder")) then return false end
+    if inst:IsA("Model") and isPlayerChar(inst) then return false end
+    return true
+end
+
+local function setHidden(p)
+    if not mapRun or mapParts[p] then return end
+    mapParts[p] = true
+    pcall(function() p.LocalTransparencyModifier = 1 end)
+    mapCount += 1
+    if mapCount % 600 == 0 then task.wait() end
+end
+
+local function hideTree(inst)
+    if not mapRun or not inst.Parent or not canTouch(inst) then return end
+    if inst:IsA("Model") or inst:IsA("Folder") then
+        if inst:FindFirstChildWhichIsA("Humanoid", true) then
+            if inst:FindFirstChildOfClass("Humanoid") then return end
+            for _, c in ipairs(inst:GetChildren()) do hideTree(c) end
+            return
+        end
+    end
+    if inst:IsA("BasePart") then setHidden(inst) end
+    for _, d in ipairs(inst:GetDescendants()) do
+        if d:IsA("BasePart") then setHidden(d) end
+    end
+end
+
+local function topLevelOf(inst)
+    local cur = inst
+    while cur.Parent and cur.Parent ~= workspace do cur = cur.Parent end
+    return cur
+end
+
+local function inHumanoidModel(inst)
+    local m = inst:FindFirstAncestorOfClass("Model")
+    while m do
+        if m:FindFirstChildOfClass("Humanoid") then return true end
+        m = m:FindFirstAncestorOfClass("Model")
+    end
+    return false
+end
+
+local function mapOn()
+    mapRun = true
+    task.spawn(function()
+        for _, c in ipairs(workspace:GetChildren()) do
+            if not mapRun then return end
+            pcall(hideTree, c)
+        end
+    end)
+    mapBag[#mapBag + 1] = workspace.DescendantAdded:Connect(function(d)
+        if not mapRun or not d:IsA("BasePart") then return end
+        local top = topLevelOf(d)
+        if CONFIG.KeepNames[top.Name] or top:IsA("Terrain") then return end
+        task.delay(0.4, function()
+            if not mapRun or not d.Parent then return end
+            if top:IsA("Model") and isPlayerChar(top) then return end
+            if inHumanoidModel(d) or isPlayerModel(d) then return end
+            setHidden(d)
+        end)
+    end)
+end
+
+local function mapOff()
+    mapRun = false
+    clearBag(mapBag)
+    for p in pairs(mapParts) do pcall(function() p.LocalTransparencyModifier = 0 end) end
+    mapParts = setmetatable({}, { __mode = "k" })
+    mapCount = 0
+end
+
+local waterStore = makeStore()
+local waterParts = setmetatable({}, { __mode = "k" })
+local waterBag, waterRun = {}, false
+
+local function nameHit(n)
+    n = n:lower()
+    return n:find("water", 1, true) ~= nil or n:find("ocean", 1, true) ~= nil or n == "sea"
+end
+
+local function isWaterPart(o)
+    if not o:IsA("BasePart") or o:IsA("Terrain") then return false end
+    if nameHit(o.Name) then return true end
+    local okMat, isMat = pcall(function() return o.Material == Enum.Material.Water end)
+    if okMat and isMat then return true end
+    local p = o.Parent
+    for _ = 1, 3 do
+        if not p or p == workspace then break end
+        if nameHit(p.Name) then return true end
+        p = p.Parent
+    end
+    return false
+end
+
+local function hideWater(o)
+    if not isWaterPart(o) then return end
+    waterParts[o] = true
+    pcall(function() o.LocalTransparencyModifier = 1 end)
+end
+
+local function waterOn()
+    waterRun = true
+    local T = workspace.Terrain
+    waterStore.set(T, "WaterTransparency", 1)
+    waterStore.set(T, "WaterReflectance", 0)
+    waterStore.set(T, "WaterWaveSize", 0)
+    waterStore.set(T, "WaterWaveSpeed", 0)
+    task.spawn(function()
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if not waterRun then return end
+            if d:IsA("BasePart") then pcall(hideWater, d) end
+            n += 1
+            if n % 1500 == 0 then task.wait() end
+        end
+    end)
+    waterBag[#waterBag + 1] = workspace.DescendantAdded:Connect(function(d)
+        if waterRun and d:IsA("BasePart") then task.defer(function() pcall(hideWater, d) end) end
+    end)
+end
+
+local function waterOff()
+    waterRun = false
+    clearBag(waterBag)
+    waterStore.restore()
+    for p in pairs(waterParts) do pcall(function() p.LocalTransparencyModifier = 0 end) end
+    waterParts = setmetatable({}, { __mode = "k" })
+end
+
+local animBag, animRun = {}, false
+local hooked = setmetatable({}, { __mode = "k" })
+
+local function freeze(animator)
+    if hooked[animator] or isPlayerModel(animator) then return end
+    hooked[animator] = true
+    for _, t in ipairs(animator:GetPlayingAnimationTracks()) do pcall(function() t:Stop(0) end) end
+    animBag[#animBag + 1] = animator.AnimationPlayed:Connect(function(t)
+        pcall(function() t:Stop(0) end)
+    end)
+end
+
+local function animOn()
+    animRun = true
+    task.spawn(function()
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if not animRun then return end
+            if d:IsA("Animator") then pcall(freeze, d) end
+            n += 1
+            if n % 1500 == 0 then task.wait() end
+        end
+    end)
+    animBag[#animBag + 1] = workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("Animator") then task.defer(function() pcall(freeze, d) end) end
+    end)
+    task.spawn(function()
+        while animRun do
+            for a in pairs(hooked) do
+                if a.Parent then
+                    for _, t in ipairs(a:GetPlayingAnimationTracks()) do pcall(function() t:Stop(0) end) end
+                end
+            end
+            task.wait(0.25)
+        end
+    end)
+end
+
+local function animOff()
+    animRun = false
+    clearBag(animBag)
+    hooked = setmetatable({}, { __mode = "k" })
+end
+
+local outStore = makeStore()
+local outParts = setmetatable({}, { __mode = "k" })
+local outBag, outRun = {}, false
+local OUT_CLASSES = { Accessory = true, Hat = true, Shirt = true, Pants = true, ShirtGraphic = true }
+
+local function hideOutfit(o)
+    if not OUT_CLASSES[o.ClassName] then return end
+    local m = o:FindFirstAncestorOfClass("Model")
+    if not m or not m:FindFirstChildOfClass("Humanoid") then return end
+    if m == LP.Character or m.Name == LP.Name then return end
+    local cn = o.ClassName
+    if cn == "Shirt" then
+        outStore.set(o, "ShirtTemplate", "")
+    elseif cn == "Pants" then
+        outStore.set(o, "PantsTemplate", "")
+    elseif cn == "ShirtGraphic" then
+        outStore.set(o, "Graphic", "")
+    else
+        for _, d in ipairs(o:GetDescendants()) do
+            if d:IsA("BasePart") then
+                outParts[d] = true
+                pcall(function() d.LocalTransparencyModifier = 1 end)
+            end
+        end
+    end
+end
+
+local function outfitOn()
+    outRun = true
+    task.spawn(function()
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if not outRun then return end
+            if OUT_CLASSES[d.ClassName] then pcall(hideOutfit, d) end
+            n += 1
+            if n % 1500 == 0 then task.wait() end
+        end
+    end)
+    outBag[#outBag + 1] = workspace.DescendantAdded:Connect(function(d)
+        if outRun and OUT_CLASSES[d.ClassName] then
+            task.delay(0.3, function() if outRun then pcall(hideOutfit, d) end end)
+        end
+    end)
+end
+
+local function outfitOff()
+    outRun = false
+    clearBag(outBag)
+    outStore.restore()
+    for p in pairs(outParts) do pcall(function() p.LocalTransparencyModifier = 0 end) end
+    outParts = setmetatable({}, { __mode = "k" })
+end
+local gfx = makeStore()
+local gfxBag, gfxRun = {}, false
+local techOrig, qualityOrig
+
+local function lowerObj(o)
+    if o:IsA("ParticleEmitter") or o:IsA("Trail") or o:IsA("Beam") or o:IsA("Fire")
+        or o:IsA("Smoke") or o:IsA("Sparkles") or o:IsA("PostEffect")
+        or o:IsA("PointLight") or o:IsA("SpotLight") or o:IsA("SurfaceLight") then
+        gfx.set(o, "Enabled", false)
+    elseif o:IsA("Atmosphere") then
+        gfx.set(o, "Density", 0); gfx.set(o, "Haze", 0)
+    elseif o:IsA("Terrain") then
+        gfx.set(o, "WaterWaveSize", 0); gfx.set(o, "WaterWaveSpeed", 0)
+        gfx.set(o, "WaterReflectance", 0); gfx.set(o, "Decoration", false)
+    elseif o:IsA("BasePart") then
+        gfx.set(o, "Material", Enum.Material.SmoothPlastic)
+        gfx.set(o, "Reflectance", 0)
+        gfx.set(o, "CastShadow", false)
+        if o:IsA("MeshPart") then gfx.set(o, "RenderFidelity", Enum.RenderFidelity.Performance) end
+    elseif o:IsA("Decal") or o:IsA("Texture") then
+        gfx.set(o, "Transparency", 1)
+    end
+end
+
+local function gfxOn()
+    gfxRun = true
+    gfx.set(Lighting, "GlobalShadows", false)
+    gfx.set(Lighting, "FogEnd", 9e9)
+    gfx.set(Lighting, "FogStart", 9e9)
+    gfx.set(Lighting, "ShadowSoftness", 0)
+    gfx.set(Lighting, "EnvironmentDiffuseScale", 0)
+    gfx.set(Lighting, "EnvironmentSpecularScale", 0)
+    pcall(function()
+        if gethiddenproperty and sethiddenproperty then
+            techOrig = gethiddenproperty(Lighting, "Technology")
+            sethiddenproperty(Lighting, "Technology", Enum.Technology.Compatibility)
+        end
+    end)
+    pcall(function()
+        local r = settings().Rendering
+        qualityOrig = r.QualityLevel
+        r.QualityLevel = Enum.QualityLevel.Level01
+    end)
+    task.spawn(function()
+        local n = 0
+        for _, root in ipairs({ Lighting, workspace }) do
+            for _, d in ipairs(root:GetDescendants()) do
+                if not gfxRun then return end
+                lowerObj(d)
+                n += 1
+                if n % 1000 == 0 then task.wait() end
+            end
+        end
+        lowerObj(workspace.Terrain)
+    end)
+    gfxBag[#gfxBag + 1] = workspace.DescendantAdded:Connect(function(d)
+        if gfxRun then lowerObj(d) end
+    end)
+    gfxBag[#gfxBag + 1] = Lighting.DescendantAdded:Connect(function(d)
+        if gfxRun then lowerObj(d) end
+    end)
+end
+
+local function gfxOff()
+    gfxRun = false
+    clearBag(gfxBag)
+    gfx.restore()
+    pcall(function()
+        if techOrig ~= nil and sethiddenproperty then sethiddenproperty(Lighting, "Technology", techOrig) end
+    end)
+    pcall(function()
+        if qualityOrig ~= nil then settings().Rendering.QualityLevel = qualityOrig end
+    end)
+end
+
+local fxStore = makeStore()
+local fxParts = setmetatable({}, { __mode = "k" })
+local fxBag, fxRun = {}, false
+local FX_CLASSES = {
+    ParticleEmitter = true, Trail = true, Beam = true, Fire = true,
+    Smoke = true, Sparkles = true, Explosion = true,
+}
+local EFFECT_SET = {}
+for _, name in ipairs(CONFIG.EffectFolders) do EFFECT_SET[name] = true end
+local INVISIBLE = NumberSequence.new(1)
+
+local function hideFxObj(o)
+    local cn = o.ClassName
+    if cn == "Explosion" then
+        fxStore.set(o, "Visible", false)
+        return
+    end
+    fxStore.set(o, "Enabled", false)
+    if cn == "ParticleEmitter" or cn == "Trail" or cn == "Beam" then
+        fxStore.set(o, "Transparency", INVISIBLE)
+    end
+end
+
+local function inEffectFolder(inst)
+    local cur, prev = inst, nil
+    while cur.Parent and cur.Parent ~= workspace do
+        prev = cur
+        cur = cur.Parent
+    end
+    return EFFECT_SET[cur.Name] == true and prev ~= nil and not CONFIG.EffectIgnore[prev.Name]
+end
+
+local function fxOn()
+    fxRun = true
+    fxBag[#fxBag + 1] = workspace.DescendantAdded:Connect(function(d)
+        if not fxRun then return end
+        if FX_CLASSES[d.ClassName] then
+            hideFxObj(d)
+        elseif d:IsA("BasePart") and inEffectFolder(d) then
+            fxParts[d] = true
+            pcall(function() d.LocalTransparencyModifier = 1 end)
+        end
+    end)
+    task.spawn(function()
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if not fxRun then return end
+            if FX_CLASSES[d.ClassName] then hideFxObj(d) end
+            n += 1
+            if n % 1500 == 0 then task.wait() end
+        end
+    end)
+end
+
+local function fxOff()
+    fxRun = false
+    clearBag(fxBag)
+    fxStore.restore()
+    for p in pairs(fxParts) do pcall(function() p.LocalTransparencyModifier = 0 end) end
+    fxParts = setmetatable({}, { __mode = "k" })
+end
+
+local COL = {
+    bg     = Color3.fromRGB(15, 17, 27),
+    card   = Color3.fromRGB(27, 30, 46),
+    card2  = Color3.fromRGB(40, 44, 68),
+    accent = Color3.fromRGB(124, 92, 255),
+    text   = Color3.fromRGB(242, 244, 255),
+    sub    = Color3.fromRGB(144, 150, 178),
+    off    = Color3.fromRGB(58, 62, 88),
+    on     = Color3.fromRGB(70, 230, 140),
+    gold   = Color3.fromRGB(255, 215, 90),
+}
+
+local function new(cls, props, parent)
+    local o = Instance.new(cls)
+    if o:IsA("GuiObject") then o.BorderSizePixel = 0 end
+    for k, v in pairs(props) do o[k] = v end
+    if parent then o.Parent = parent end
+    return o
+end
+local function corner(o, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, o) end
+local function stroke(o, c, t, tr)
+    return new("UIStroke", { Color = c, Thickness = t or 1, Transparency = tr or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
+end
+local function grad(o, c1, c2, rot)
+    return new("UIGradient", { Color = ColorSequence.new(c1, c2), Rotation = rot or 0 }, o)
+end
+local function tween(o, t, props, style, dir)
+    TweenService:Create(o, TweenInfo.new(t, style or Enum.EasingStyle.Quad,
+        dir or Enum.EasingDirection.Out), props):Play()
+end
+
+local gui = new("ScreenGui", {
+    Name = "LiteMenu", ResetOnSpawn = false, IgnoreGuiInset = true,
+    DisplayOrder = 999, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+local okParent = pcall(function()
+    gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+end)
+if not okParent or not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+
+local function makeDraggable(handle, target, onClick)
+    local dragging, moved, startPos, startInput = false, false, nil, nil
+    handle.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved = true, false
+            startPos, startInput = target.Position, i.Position
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if not moved and onClick then onClick() end
+                end
+            end)
+        end
+    end)
+    connect(UIS.InputChanged, function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+            or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - startInput
+            if d.Magnitude > 6 then moved = true end
+            if moved then
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                    startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end)
+end
+
+local win = new("Frame", {
+    Name = "Window", AnchorPoint = Vector2.new(0.5, 0.5),
+    Size = UDim2.new(0.86, 0, 0.84, 0), Position = UDim2.new(0.5, 0, 0.5, 0),
+    BackgroundColor3 = Color3.new(1, 1, 1), Visible = false,
+}, gui)
+corner(win, 22)
+grad(win, Color3.fromRGB(27, 29, 48), Color3.fromRGB(11, 12, 20), 90)
+stroke(win, COL.accent, 2, 0.3)
+new("UISizeConstraint", { MinSize = Vector2.new(300, 260), MaxSize = Vector2.new(440, 540) }, win)
+local uiscale = new("UIScale", { Scale = 1 }, win)
+local baseScale = 1
+
+local function setMenu(v)
+    if v then
+        win.Visible = true
+        uiscale.Scale = baseScale * 0.92
+        tween(uiscale, 0.2, { Scale = baseScale })
+    else
+        win.Visible = false
+    end
+end
+
+local PAGE_POS, PAGE_SIZE = UDim2.new(0, 12, 0, 66), UDim2.new(1, -24, 1, -78)
+local function makePage(visible)
+    local p = new("ScrollingFrame", {
+        Position = PAGE_POS, Size = PAGE_SIZE, BackgroundTransparency = 1, ScrollBarThickness = 4,
+        ScrollBarImageColor3 = COL.accent, CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = visible,
+    }, win)
+    new("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+    return p
+end
+local list = makePage(true)
+
+do
+    local header = new("Frame", { Size = UDim2.new(1, 0, 0, 58), BackgroundTransparency = 1 }, win)
+    local title = new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 20, 0, 9), Size = UDim2.new(1, -160, 0, 26),
+        Text = "⚡ LITE MENU", Font = Enum.Font.GothamBlack, TextSize = 22,
+        TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left,
+    }, header)
+    grad(title, Color3.fromRGB(165, 135, 255), Color3.fromRGB(90, 200, 255), 0)
+    new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 20, 0, 36), Size = UDim2.new(1, -160, 0, 16),
+        Text = "Giảm lag • Giải trí • Tăng FPS", Font = Enum.Font.Gotham, TextSize = 12,
+        TextColor3 = COL.sub, TextXAlignment = Enum.TextXAlignment.Left,
+    }, header)
+    local closeBtn = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 11), Size = UDim2.new(0, 36, 0, 36),
+        BackgroundColor3 = COL.card2, Text = "✕", Font = Enum.Font.GothamBold, TextSize = 16,
+        TextColor3 = COL.text, AutoButtonColor = true,
+    }, header)
+    corner(closeBtn, 12)
+    new("Frame", { Position = UDim2.new(0, 16, 1, -1), Size = UDim2.new(1, -32, 0, 1),
+        BackgroundColor3 = COL.card2 }, header)
+    closeBtn.Activated:Connect(function() setMenu(false) end)
+    local function sizeBtn(text, x, delta)
+        local b = new("TextButton", {
+            AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, x, 0, 11), Size = UDim2.new(0, 36, 0, 36),
+            BackgroundColor3 = COL.card2, Text = text, Font = Enum.Font.GothamBold, TextSize = 13,
+            TextColor3 = COL.text, AutoButtonColor = true,
+        }, header)
+        corner(b, 12)
+        b.Activated:Connect(function()
+            baseScale = math.clamp(baseScale + delta, 0.6, 1.15)
+            tween(uiscale, 0.12, { Scale = baseScale })
+        end)
+    end
+    sizeBtn("A+", -56, 0.1)
+    sizeBtn("A-", -98, -0.1)
+    makeDraggable(header, win)
+end
+
+local N, PLOT_H = 30, 84
+local PINK, GREEN = Color3.fromRGB(255, 92, 170), Color3.fromRGB(60, 255, 130)
+local ORANGE, RED = Color3.fromRGB(255, 150, 30), Color3.fromRGB(255, 50, 50)
+
+local function fpsColor(v)
+    return PINK:Lerp(GREEN, math.clamp((v - 25) / 30, 0, 1))
+end
+local function pingColor(v)
+    return ORANGE:Lerp(RED, math.clamp((v - 150) / 150, 0, 1))
+end
+local function makeChart(layoutOrder, name, parent)
+    local c = { bars = {}, segs = {}, strokes = {} }
+    local card = new("Frame", {
+        Size = UDim2.new(1, parent and 0 or -6, 0, 162), BackgroundColor3 = Color3.new(1, 1, 1),
+        LayoutOrder = layoutOrder, ClipsDescendants = true,
+    }, parent or list)
+    corner(card, 16)
+    stroke(card, Color3.fromRGB(40, 130, 105), 1.5, 0.45)
+    new("UIGradient", {
+        Rotation = 55,
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(18, 92, 72)),
+            ColorSequenceKeypoint.new(0.45, Color3.fromRGB(9, 32, 32)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(5, 10, 14)),
+        }),
+    }, card)
+    c.name = new("TextLabel", {
+        Text = name, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.fromRGB(120, 205, 182),
+        BackgroundTransparency = 1, Position = UDim2.new(0, 18, 0, 10), Size = UDim2.new(0, 160, 0, 16),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, card)
+    c.val = new("TextLabel", {
+        Text = "--", Font = Enum.Font.GothamBlack, TextSize = 32, TextColor3 = COL.text,
+        BackgroundTransparency = 1, Position = UDim2.new(0, 18, 0, 24), Size = UDim2.new(0, 170, 0, 40),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, card)
+    c.arrow = new("TextLabel", {
+        Text = "▬", Font = Enum.Font.GothamBold, TextSize = 17, TextColor3 = COL.sub,
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -18, 0, 16), Size = UDim2.new(0, 130, 0, 22),
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, card)
+    c.avg = new("TextLabel", {
+        Text = "", Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = COL.sub,
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -18, 0, 42), Size = UDim2.new(0, 130, 0, 16),
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, card)
+
+    local plot = new("Frame", {
+        Position = UDim2.new(0, 18, 0, 72), Size = UDim2.new(1, -36, 0, PLOT_H),
+        BackgroundTransparency = 1,
+    }, card)
+    for k = 1, 3 do
+        new("Frame", {
+            Position = UDim2.new(0, 0, k / 4, 0), Size = UDim2.new(1, 0, 0, 1),
+            BackgroundColor3 = Color3.fromRGB(90, 210, 180), BackgroundTransparency = 0.9,
+        }, plot)
+    end
+    for i = 1, N do
+        local bar = new("Frame", { Visible = false, ZIndex = 1 }, plot)
+        new("UIGradient", {
+            Rotation = 90,
+            Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 0.2),
+                NumberSequenceKeypoint.new(1, 0.92),
+            }),
+        }, bar)
+        c.bars[i] = bar
+    end
+    for i = 1, N - 1 do
+        local seg = new("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.new(0, 4, 0, 2),
+            Visible = false, ZIndex = 3,
+        }, plot)
+        corner(seg, 1)
+        c.strokes[i] = stroke(seg, Color3.new(1, 1, 1), 3, 0.7)
+        c.segs[i] = seg
+    end
+    c.head = new("TextLabel", {
+        Text = "▲", Font = Enum.Font.GothamBold, TextSize = 24, BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.new(0, 26, 0, 26),
+        Visible = false, ZIndex = 4,
+    }, plot)
+
+    function c.render(hist, v, prev, colorFn, minPeak, suffix, opts)
+        opts = opts or {}
+        local col = colorFn(v, prev)
+        c.val.Text = (opts.fmt and opts.fmt(v) or tostring(math.floor(v + 0.5))) .. suffix
+        c.val.TextColor3 = col
+        if opts.arrow then
+            c.arrow.Text, c.arrow.TextColor3 = opts.arrow(v, prev, col)
+        else
+            local d = math.floor(v + 0.5) - math.floor((prev or v) + 0.5)
+            if d > 0 then
+                c.arrow.Text, c.arrow.TextColor3 = "▲ +" .. d, col
+            elseif d < 0 then
+                c.arrow.Text, c.arrow.TextColor3 = "▼ " .. d, col
+            else
+                c.arrow.Text, c.arrow.TextColor3 = "▬ 0", COL.sub
+            end
+        end
+        local peak, sum = minPeak, 0
+        for _, h in ipairs(hist) do
+            if h > peak then peak = h end
+            sum += h
+        end
+        c.avg.Text = opts.avg or ("TB " .. math.floor(sum / #hist + 0.5) .. suffix)
+        local lo = opts.lo or 0
+        local span = math.max(peak - lo, 1e-6)
+        local W = plot.AbsoluteSize.X
+        if W < 40 then W = 280 end
+        local barW = W / N
+        local count = #hist
+        local off = N - count
+        local pts = {}
+        for slot = 1, N do
+            local bar = c.bars[slot]
+            local idx = slot - off
+            if idx >= 1 then
+                local hv = hist[idx]
+                local h = math.clamp((hv - lo) / span, 0.08, 1)
+                bar.Visible = true
+                bar.BackgroundColor3 = colorFn(hv, hist[idx - 1])
+                bar.Size = UDim2.new(0, barW - 2, 0, PLOT_H * h)
+                bar.Position = UDim2.new(0, (slot - 1) * barW + 1, 0, PLOT_H * (1 - h))
+                pts[idx] = Vector2.new((slot - 0.5) * barW, PLOT_H * (1 - h))
+            else
+                bar.Visible = false
+            end
+        end
+        for s = 1, N - 1 do
+            local seg = c.segs[s]
+            local a, b = pts[s - off], pts[s + 1 - off]
+            if a and b then
+                local dv = b - a
+                seg.Visible = true
+                seg.Size = UDim2.new(0, dv.Magnitude + 1, 0, 2)
+                seg.Position = UDim2.new(0, (a.X + b.X) / 2, 0, (a.Y + b.Y) / 2)
+                seg.Rotation = math.deg(math.atan2(dv.Y, dv.X))
+                seg.BackgroundColor3 = col
+                c.strokes[s].Color = col
+            else
+                seg.Visible = false
+            end
+        end
+        local last = pts[count]
+        local before = pts[count - 1]
+        local dir = before and (last - before) or Vector2.new(1, 0)
+        if dir.Magnitude < 0.01 then dir = Vector2.new(1, 0) end
+        c.head.Visible = true
+        c.head.Position = UDim2.new(0, last.X, 0, last.Y)
+        c.head.Rotation = math.deg(math.atan2(dir.Y, dir.X)) + 90
+        c.head.TextColor3 = col
+    end
+    return c
+end
+
+local fpsChart  = makeChart(1, "FPS")
+local pingChart = makeChart(2, "PING")
+
+local hud = new("Frame", {
+    Name = "Hud", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 6),
+    Size = UDim2.new(0, 140, 0, 26), BackgroundColor3 = Color3.fromRGB(8, 12, 16),
+    BackgroundTransparency = 0.25, Visible = false,
+}, gui)
+corner(hud, 13)
+stroke(hud, Color3.fromRGB(50, 70, 80), 1, 0.4)
+local hudFps = new("TextLabel", {
+    Text = "FPS --", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = GREEN,
+    BackgroundTransparency = 1, Position = UDim2.new(0, 11, 0, 0), Size = UDim2.new(0.5, -11, 1, 0),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, hud)
+local hudPing = new("TextLabel", {
+    Text = "--ms", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = ORANGE,
+    BackgroundTransparency = 1, Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.new(0.5, -11, 1, 0),
+    TextXAlignment = Enum.TextXAlignment.Right,
+}, hud)
+makeDraggable(hud, hud)
+
+local function getPing()
+    local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+    if ok and v then return v end
+    local ok2, p = pcall(function() return LP:GetNetworkPing() * 2000 end)
+    return (ok2 and p) or 0
+end
+
+local function push(h, v)
+    h[#h + 1] = v
+    if #h > N then table.remove(h, 1) end
+end
+
+local fpsHist, pingHist = {}, {}
+local lastFps, lastPing
+local frames, acc = 0, 0
+connect(RunService.RenderStepped, function(dt)
+    frames += 1
+    acc += dt
+    if acc >= 0.5 then
+        local fps = frames / acc
+        frames, acc = 0, 0
+        local ping = getPing()
+        push(fpsHist, fps)
+        push(pingHist, ping)
+        if hud.Visible then
+            hudFps.Text = "FPS " .. math.floor(fps + 0.5)
+            hudFps.TextColor3 = fpsColor(fps)
+            hudPing.Text = math.floor(ping + 0.5) .. "ms"
+            hudPing.TextColor3 = pingColor(ping)
+        end
+        if win.Visible and list.Visible then
+            fpsChart.render(fpsHist, fps, lastFps, fpsColor, 60, "")
+            pingChart.render(pingHist, ping, lastPing, pingColor, 200, "ms")
+        end
+        lastFps, lastPing = fps, ping
+    end
+end)
+
+local switches, state, order = {}, {}, {}
+local features = {}
+
+local function addToggle(idx, key, icon, titleText, descText, onFn, offFn)
+    features[key] = { on = onFn, off = offFn }
+    order[#order + 1] = key
+    local row = new("Frame", { Size = UDim2.new(1, -6, 0, 64), BackgroundColor3 = COL.card,
+        LayoutOrder = idx }, list)
+    corner(row, 14)
+    stroke(row, Color3.fromRGB(46, 50, 78), 1, 0.3)
+    local ib = new("Frame", { Position = UDim2.new(0, 12, 0.5, -20), Size = UDim2.new(0, 40, 0, 40),
+        BackgroundColor3 = COL.card2 }, row)
+    corner(ib, 12)
+    new("TextLabel", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = icon,
+        TextSize = 22, Font = Enum.Font.GothamBold, TextColor3 = COL.text }, ib)
+    new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 64, 0, 11), Size = UDim2.new(1, -140, 0, 20),
+        Text = titleText, Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = COL.text,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, row)
+    new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 64, 0, 33), Size = UDim2.new(1, -140, 0, 18),
+        Text = descText, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = COL.sub,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, row)
+    local track = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+        Size = UDim2.new(0, 52, 0, 28), BackgroundColor3 = COL.off }, row)
+    corner(track, 14)
+    local knob = new("Frame", { Position = UDim2.new(0, 3, 0.5, -11), Size = UDim2.new(0, 22, 0, 22),
+        BackgroundColor3 = Color3.new(1, 1, 1) }, track)
+    corner(knob, 11)
+    local btn = new("TextButton", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "" }, row)
+
+    state[key] = false
+    local function set(v)
+        if state[key] == v then return end
+        state[key] = v
+        tween(track, 0.15, { BackgroundColor3 = v and COL.on or COL.off })
+        tween(knob, 0.15, { Position = v and UDim2.new(1, -25, 0.5, -11) or UDim2.new(0, 3, 0.5, -11) })
+        task.spawn(function()
+            local ok, err = pcall(v and onFn or offFn)
+            if not ok then warn("[LiteMenu] " .. key .. ": " .. tostring(err)) end
+        end)
+    end
+    btn.Activated:Connect(function() set(not state[key]) end)
+    switches[key] = { set = set }
+end
+
+addToggle(10, "hud",    "📊", "FPS / Ping góc phải",    "Bảng nhỏ góc trên bên phải",
+    function() hud.Visible = true end, function() hud.Visible = false end)
+addToggle(11, "map",    "🗺️", "Xóa toàn bộ map",        "Chỉ ẩn hình, không đụng game", mapOn, mapOff)
+addToggle(12, "water",  "🌊", "Xóa nước / biển",        "Ẩn biển, tắt sóng, bật lại được", waterOn, waterOff)
+addToggle(13, "npc",    "🧍", "Tắt hoạt ảnh NPC/quái",     "Chỉ ẩn hình, không ảnh hưởng đánh", animOn, animOff)
+addToggle(14, "outfit", "👕", "Xóa trang phục",         "Chỉ ẩn hình NPC/quái/người khác", outfitOn, outfitOff)
+addToggle(15, "gfx",    "🎨", "Giảm đồ họa tối đa",     "Bóng, hạt, vật liệu, ánh sáng", gfxOn, gfxOff)
+addToggle(16, "fx",     "✨", "Ẩn kỹ năng / kiếm khí", "Chỉ ẩn hình, vẫn trúng bình thường", fxOn, fxOff)
+
+do
+    local btnRow = new("Frame", { Size = UDim2.new(1, -6, 0, 48), BackgroundTransparency = 1, LayoutOrder = 20 }, list)
+    local function bigBtn(text, x, color, fn)
+        local b = new("TextButton", {
+            Position = UDim2.new(x, x == 0 and 0 or 5, 0, 0), Size = UDim2.new(0.5, -5, 1, 0),
+            BackgroundColor3 = color, Text = text, Font = Enum.Font.GothamBold, TextSize = 15,
+            TextColor3 = Color3.new(1, 1, 1), AutoButtonColor = true,
+        }, btnRow)
+        corner(b, 14)
+        b.Activated:Connect(fn)
+    end
+    bigBtn("Bật tất cả", 0, COL.accent, function()
+        for _, k in ipairs(order) do if k ~= "hud" then switches[k].set(true) end end
+    end)
+    bigBtn("Tắt tất cả", 0.5, COL.off, function()
+        for _, k in ipairs(order) do if k ~= "hud" then switches[k].set(false) end end
+    end)
+end
+
+local function buildGame()
+    local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(800, 400)
+    local W = math.floor(math.min(390, vp.X * 0.94))
+    local H = math.floor(math.min(600, vp.Y * 0.92))
+    local CASH0, FEE, MAXH = 10000, 0.001, 120
+    local TICKERS = {
+        { id = "TIGR", icon = "🐯", name = "Hổ Vàng", p = 120, vol = 0.012 },
+        { id = "PNDA", icon = "🐼", name = "Gấu Trúc", p = 80, vol = 0.008 },
+        { id = "MOON", icon = "🚀", name = "Mặt Trăng", p = 25, vol = 0.030 },
+        { id = "PHO", icon = "🍜", name = "Phở 24", p = 55, vol = 0.015 },
+    }
+    local GOOD = { "báo lợi nhuận tăng mạnh", "ký được hợp đồng lớn", "được khen ngợi", "ra sản phẩm mới" }
+    local BAD = { "bị điều tra", "báo lỗ bất ngờ", "mất khách hàng lớn", "gặp sự cố sản xuất" }
+    local mkt = ENV.__LITE_MKT
+    if not mkt then
+        mkt = { cash = CASH0, realized = 0, stocks = {}, trades = {}, news = {} }
+        for i, t in ipairs(TICKERS) do
+            local hist, p = {}, t.p
+            for k = 1, 60 do
+                p = math.max(1, p * math.exp((math.random() - 0.5) * 2 * t.vol))
+                hist[k] = p
+            end
+            mkt.stocks[i] = { price = p, hist = hist, trend = 0, shares = 0, cost = 0 }
+        end
+        ENV.__LITE_MKT = mkt
+    end
+
+    local selIdx, qtyChoice, minimized, savedPos = 1, 5, false, nil
+    local refreshAll, selectTicker
+
+    local function fmt(n)
+        local s = tostring(math.floor(n + 0.5))
+        local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+        return (out:gsub("^,", ""))
+    end
+    local function f2(x) return string.format("%.2f", x) end
+    local function signedFmt(x)
+        return (x >= 0 and "+" or "-") .. fmt(math.abs(x))
+    end
+    local function pctText(x)
+        return (x >= 0 and "▲ +" or "▼ ") .. string.format("%.2f", x) .. "%"
+    end
+    local function pnlColor(x)
+        if x > 0.005 then return GREEN end
+        if x < -0.005 then return PINK end
+        return COL.sub
+    end
+    local function lbl(parent, props)
+        props.BackgroundTransparency = 1
+        return new("TextLabel", props, parent)
+    end
+
+    local panel = new("Frame", {
+        Name = "MarketPanel", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
+        Size = UDim2.new(0, W, 0, H), BackgroundColor3 = Color3.new(1, 1, 1),
+        Visible = false, ClipsDescendants = true,
+    }, gui)
+    corner(panel, 20)
+    grad(panel, Color3.fromRGB(22, 34, 40), Color3.fromRGB(9, 12, 18), 90)
+    stroke(panel, Color3.fromRGB(40, 130, 105), 2, 0.4)
+    local pscale = new("UIScale", { Scale = 1 }, panel)
+
+    local bar = new("Frame", { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1 }, panel)
+    lbl(bar, {
+        Text = "📈 CHỨNG KHOÁN", Font = Enum.Font.GothamBlack, TextSize = 17, TextColor3 = GREEN,
+        Position = UDim2.new(0, 14, 0, 6), Size = UDim2.new(1, -110, 0, 22),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local subLbl = lbl(bar, {
+        Text = "", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = COL.sub,
+        Position = UDim2.new(0, 14, 0, 28), Size = UDim2.new(1, -110, 0, 16),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local minBtn = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -52, 0, 7), Size = UDim2.new(0, 34, 0, 34),
+        BackgroundColor3 = COL.card2, Text = "—", Font = Enum.Font.GothamBold, TextSize = 16,
+        TextColor3 = COL.text, AutoButtonColor = true,
+    }, bar)
+    corner(minBtn, 11)
+    local closeBtn2 = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 7), Size = UDim2.new(0, 34, 0, 34),
+        BackgroundColor3 = COL.card2, Text = "✕", Font = Enum.Font.GothamBold, TextSize = 15,
+        TextColor3 = COL.text, AutoButtonColor = true,
+    }, bar)
+    corner(closeBtn2, 11)
+    new("Frame", { Position = UDim2.new(0, 14, 1, -1), Size = UDim2.new(1, -28, 0, 1),
+        BackgroundColor3 = COL.card2 }, bar)
+    makeDraggable(bar, panel)
+
+    local body = new("ScrollingFrame", {
+        Position = UDim2.new(0, 8, 0, 52), Size = UDim2.new(1, -16, 1, -60), BackgroundTransparency = 1,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = COL.accent, CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    }, panel)
+    new("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+    new("UIPadding", { PaddingRight = UDim.new(0, 6) }, body)
+
+    local function makeCard(order, spacing)
+        local f = new("Frame", {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundColor3 = COL.card, LayoutOrder = order,
+        }, body)
+        corner(f, 14)
+        stroke(f, Color3.fromRGB(46, 50, 78), 1, 0.3)
+        new("UIPadding", {
+            PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10),
+            PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+        }, f)
+        new("UIListLayout", { Padding = UDim.new(0, spacing or 8), SortOrder = Enum.SortOrder.LayoutOrder }, f)
+        return f
+    end
+    local function rowFrame(parent, h, order)
+        return new("Frame", { Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1, LayoutOrder = order }, parent)
+    end
+
+    local sel = makeCard(1)
+    lbl(sel, {
+        Text = "GIAO DỊCH  •  phí 0.1%  •  xu ảo", Font = Enum.Font.GothamBold, TextSize = 11,
+        TextColor3 = COL.sub, Size = UDim2.new(1, 0, 0, 14), LayoutOrder = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local tickRow = rowFrame(sel, 40, 2)
+    new("UIGridLayout", {
+        CellSize = UDim2.new(0.25, -6, 1, 0), CellPadding = UDim2.new(0, 8, 0, 0),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, tickRow)
+    local tickStroke = {}
+    for i, t in ipairs(TICKERS) do
+        local b = new("TextButton", {
+            Text = t.icon .. " " .. t.id, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = COL.text,
+            BackgroundColor3 = COL.card2, LayoutOrder = i, AutoButtonColor = true,
+        }, tickRow)
+        corner(b, 10)
+        tickStroke[i] = stroke(b, GREEN, 2, 1)
+        b.Activated:Connect(function() selectTicker(i) end)
+    end
+
+    local qtyRow = rowFrame(sel, 38, 3)
+    new("UIGridLayout", {
+        CellSize = UDim2.new(0.2, -6, 1, 0), CellPadding = UDim2.new(0, 7, 0, 0),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, qtyRow)
+    local qtyStroke = {}
+    local QTYS = { { "1", 1 }, { "5", 5 }, { "10", 10 }, { "50", 50 }, { "MAX", "max" } }
+    for i, q in ipairs(QTYS) do
+        local b = new("TextButton", {
+            Text = q[1], Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = COL.text,
+            BackgroundColor3 = COL.card2, LayoutOrder = i, AutoButtonColor = true,
+        }, qtyRow)
+        corner(b, 10)
+        qtyStroke[q[2]] = stroke(b, COL.gold, 2, 1)
+        b.Activated:Connect(function()
+            qtyChoice = q[2]
+            for k, s in pairs(qtyStroke) do s.Transparency = (k == qtyChoice) and 0 or 1 end
+        end)
+    end
+
+    local actRow = rowFrame(sel, 54, 4)
+    local function mkAct(text, color, x)
+        local b = new("TextButton", {
+            Position = UDim2.new(x, x == 0 and 0 or 4, 0, 0), Size = UDim2.new(0.5, -4, 1, 0),
+            BackgroundColor3 = color, Text = text, Font = Enum.Font.GothamBlack, TextSize = 18,
+            TextColor3 = Color3.new(1, 1, 1), AutoButtonColor = true,
+        }, actRow)
+        corner(b, 12)
+        return b
+    end
+    local buyBtn = mkAct("▲  MUA", Color3.fromRGB(30, 150, 98), 0)
+    local sellBtn = mkAct("▼  BÁN", Color3.fromRGB(198, 58, 112), 0.5)
+    local infoSel = lbl(sel, {
+        Text = "", Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = COL.sub,
+        Size = UDim2.new(1, 0, 0, 16), LayoutOrder = 5, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local msgLbl = lbl(sel, {
+        Text = "", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = COL.sub,
+        Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 6, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+
+    local chart = makeChart(2, "", body)
+
+    local pf = makeCard(3)
+    local eqRow = rowFrame(pf, 50, 1)
+    lbl(eqRow, {
+        Text = "TỔNG TÀI SẢN", Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = COL.sub,
+        Size = UDim2.new(0.6, 0, 0, 14), TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local eqLbl = lbl(eqRow, {
+        Text = "", Font = Enum.Font.GothamBlack, TextSize = 26, TextColor3 = COL.gold,
+        Position = UDim2.new(0, 0, 0, 16), Size = UDim2.new(0.6, 0, 0, 32),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local plPct = lbl(eqRow, {
+        Text = "", Font = Enum.Font.GothamBlack, TextSize = 18, AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, 0, 0, 8), Size = UDim2.new(0.4, 0, 0, 22),
+        TextXAlignment = Enum.TextXAlignment.Right,
+    })
+    local plAbs = lbl(eqRow, {
+        Text = "", Font = Enum.Font.Gotham, TextSize = 12, AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, 0, 0, 32), Size = UDim2.new(0.4, 0, 0, 16),
+        TextXAlignment = Enum.TextXAlignment.Right,
+    })
+
+    local cellRow = rowFrame(pf, 46, 2)
+    new("UIGridLayout", {
+        CellSize = UDim2.new(0.3333, -6, 1, 0), CellPadding = UDim2.new(0, 8, 0, 0),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, cellRow)
+    local function statCell(order, title)
+        local f = new("Frame", { BackgroundColor3 = COL.card2, LayoutOrder = order }, cellRow)
+        corner(f, 10)
+        lbl(f, {
+            Text = title, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COL.sub,
+            Position = UDim2.new(0, 10, 0, 5), Size = UDim2.new(1, -20, 0, 14),
+            TextXAlignment = Enum.TextXAlignment.Left,
+        })
+        return lbl(f, {
+            Text = "--", Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = COL.text,
+            Position = UDim2.new(0, 10, 0, 21), Size = UDim2.new(1, -20, 0, 20),
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+    end
+    local cashV = statCell(1, "Tiền mặt")
+    local stockV = statCell(2, "Cổ phiếu")
+    local realV = statCell(3, "Đã chốt")
+
+    local function section(text, order)
+        return lbl(pf, {
+            Text = text, Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = COL.sub,
+            Size = UDim2.new(1, 0, 0, 14), LayoutOrder = order, TextXAlignment = Enum.TextXAlignment.Left,
+        })
+    end
+    local function textBlock(order, color)
+        return lbl(pf, {
+            Text = "", Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = color or COL.text,
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+            LayoutOrder = order, TextXAlignment = Enum.TextXAlignment.Left,
+            TextYAlignment = Enum.TextYAlignment.Top,
+        })
+    end
+
+    local posTitle = section("VỊ THẾ", 3)
+    local posLbl = textBlock(4)
+    local statTitle = section("THỐNG KÊ", 5)
+    local statsLbl = textBlock(6, COL.sub)
+    local trendLbl = lbl(pf, {
+        Text = "", Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = COL.gold,
+        Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 7, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    section("BẢNG GIÁ  (bấm để chọn mã)", 8)
+    local watch = {}
+    for i, t in ipairs(TICKERS) do
+        local r = new("Frame", {
+            Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = COL.card2, LayoutOrder = 8 + i,
+        }, pf)
+        corner(r, 8)
+        local st = stroke(r, GREEN, 2, 1)
+        lbl(r, {
+            Text = t.icon .. " " .. t.id, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = COL.text,
+            Position = UDim2.new(0, 10, 0, 0), Size = UDim2.new(0.36, 0, 1, 0),
+            TextXAlignment = Enum.TextXAlignment.Left,
+        })
+        local priceL = lbl(r, {
+            Text = "", Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = COL.text,
+            Position = UDim2.new(0.34, 0, 0, 0), Size = UDim2.new(0.28, 0, 1, 0),
+            TextXAlignment = Enum.TextXAlignment.Right,
+        })
+        local chgL = lbl(r, {
+            Text = "", Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = COL.sub,
+            Position = UDim2.new(0.62, 0, 0, 0), Size = UDim2.new(0.38, -10, 1, 0),
+            TextXAlignment = Enum.TextXAlignment.Right,
+        })
+        local hit = new("TextButton", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "" }, r)
+        hit.Activated:Connect(function() selectTicker(i) end)
+        watch[i] = { price = priceL, chg = chgL, sel = st }
+    end
+    section("LỆNH GẦN ĐÂY", 14)
+    local tradeLbl = textBlock(15, COL.sub)
+    section("TIN TỨC", 16)
+    local newsLbl = textBlock(17, COL.sub)
+    local resetBtn = new("TextButton", {
+        Text = "↺  Làm lại từ đầu (10,000 xu)", Font = Enum.Font.GothamBold, TextSize = 13,
+        TextColor3 = COL.text, BackgroundColor3 = COL.card2, AutoButtonColor = true,
+        Size = UDim2.new(1, 0, 0, 34), LayoutOrder = 18,
+    }, pf)
+    corner(resetBtn, 10)
+    lbl(pf, {
+        Text = "Giá do máy tạo ngẫu nhiên, chỉ để giải trí với xu ảo.", Font = Enum.Font.Gotham,
+        TextSize = 11, TextColor3 = COL.sub, Size = UDim2.new(1, 0, 0, 16), LayoutOrder = 19,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+
+    local function gauss()
+        return (math.random() + math.random() + math.random() + math.random() - 2) * 1.7
+    end
+    local function sma(h, n)
+        local c = #h
+        if c == 0 then return 0 end
+        local k = math.min(n, c)
+        local sum = 0
+        for i = c - k + 1, c do sum += h[i] end
+        return sum / k
+    end
+    local function volatility(h, n)
+        local c = #h
+        local k = math.min(n, c - 1)
+        if k < 2 then return 0 end
+        local rets, mean = {}, 0
+        for i = c - k + 1, c do
+            local r = math.log(h[i] / h[i - 1])
+            rets[#rets + 1] = r
+            mean += r
+        end
+        mean = mean / #rets
+        local var = 0
+        for _, r in ipairs(rets) do var += (r - mean) ^ 2 end
+        return math.sqrt(var / #rets) * 100
+    end
+    local function equity()
+        local e = mkt.cash
+        for _, s in ipairs(mkt.stocks) do e += s.shares * s.price end
+        return e
+    end
+    local function maxBuy(s)
+        return math.max(0, math.floor(mkt.cash / (s.price * (1 + FEE))))
+    end
+    local function stockColor(v, prev)
+        if prev == nil or v >= prev then return GREEN end
+        return PINK
+    end
+    local function stockArrow(v, prev, col)
+        if not prev then return "▬ 0.00%", COL.sub end
+        local pct = (v / prev - 1) * 100
+        if pct > 0.005 or pct < -0.005 then return pctText(pct), col end
+        return "▬ 0.00%", COL.sub
+    end
+    local function tickMarket()
+        for i, t in ipairs(TICKERS) do
+            local s = mkt.stocks[i]
+            s.trend = s.trend * 0.95 + (math.random() - 0.5) * t.vol * 0.35
+            local ret = s.trend + t.vol * gauss() * 0.6
+            if math.random() < 0.012 then
+                local j = (0.03 + math.random() * 0.05) * (math.random() < 0.5 and -1 or 1)
+                ret += j
+                local pool = j > 0 and GOOD or BAD
+                table.insert(mkt.news, 1, os.date("%H:%M:%S") .. "  " .. t.icon .. " " .. t.name
+                    .. " " .. pool[math.random(#pool)] .. (j > 0 and "  ▲" or "  ▼"))
+                if #mkt.news > 5 then table.remove(mkt.news) end
+            end
+            s.price = math.max(1, s.price * math.exp(ret))
+            s.hist[#s.hist + 1] = s.price
+            if #s.hist > MAXH then table.remove(s.hist, 1) end
+        end
+    end
+
+    local function refreshHeader()
+        local eq = equity()
+        local pl = eq - CASH0
+        subLbl.Text = fmt(eq) .. " xu   •   " .. pctText(pl / CASH0 * 100)
+        subLbl.TextColor3 = pnlColor(pl)
+    end
+
+    refreshAll = function()
+        refreshHeader()
+        local t, s = TICKERS[selIdx], mkt.stocks[selIdx]
+        local h = s.hist
+        local n = #h
+
+        local first = math.max(1, n - N + 1)
+        local win, lo, hi = {}, math.huge, 0
+        for i = first, n do
+            local v = h[i]
+            win[#win + 1] = v
+            if v < lo then lo = v end
+            if v > hi then hi = v end
+        end
+        local pad = (hi - lo) * 0.08 + 1e-6
+        chart.name.Text = t.icon .. "  " .. t.id .. "  •  " .. t.name
+        chart.render(win, s.price, h[n - 1], stockColor, hi, "", {
+            lo = lo - pad, fmt = f2, arrow = stockArrow, avg = "SMA10 " .. f2(sma(h, 10)),
+        })
+
+        for i, st in ipairs(mkt.stocks) do
+            local hh = st.hist
+            local ref = hh[math.max(1, #hh - 10)]
+            local chg = (st.price / ref - 1) * 100
+            local r = watch[i]
+            r.price.Text = f2(st.price)
+            r.chg.Text = pctText(chg)
+            r.chg.TextColor3 = pnlColor(chg)
+            r.sel.Transparency = (i == selIdx) and 0 or 1
+            tickStroke[i].Transparency = (i == selIdx) and 0 or 1
+        end
+
+        local eq = equity()
+        local pl = eq - CASH0
+        eqLbl.Text = fmt(eq)
+        plPct.Text = pctText(pl / CASH0 * 100)
+        plPct.TextColor3 = pnlColor(pl)
+        plAbs.Text = signedFmt(pl) .. " xu"
+        plAbs.TextColor3 = pnlColor(pl)
+        cashV.Text = fmt(mkt.cash)
+        stockV.Text = fmt(eq - mkt.cash)
+        realV.Text = signedFmt(mkt.realized)
+        realV.TextColor3 = pnlColor(mkt.realized)
+
+        infoSel.Text = "Giá " .. f2(s.price) .. "  •  Đang có " .. s.shares .. " cp  •  Mua tối đa " .. maxBuy(s)
+        posTitle.Text = "VỊ THẾ  " .. t.icon .. " " .. t.id
+        if s.shares > 0 then
+            local upl = (s.price - s.cost) * s.shares
+            local uplPct = (s.price / s.cost - 1) * 100
+            posLbl.Text = "Giữ " .. s.shares .. " cp  •  Giá vốn " .. f2(s.cost) .. "\nLãi/Lỗ " .. signedFmt(upl)
+                .. " xu  (" .. pctText(uplPct) .. ")"
+            posLbl.TextColor3 = pnlColor(upl)
+        else
+            posLbl.Text = "Chưa giữ cổ phiếu " .. t.id
+            posLbl.TextColor3 = COL.sub
+        end
+
+        local hi30, lo30 = 0, math.huge
+        for i = first, n do
+            if h[i] > hi30 then hi30 = h[i] end
+            if h[i] < lo30 then lo30 = h[i] end
+        end
+        local chg30 = (h[n] / h[first] - 1) * 100
+        local sm10, sm30 = sma(h, 10), sma(h, 30)
+        statTitle.Text = "THỐNG KÊ  " .. t.icon .. " " .. t.id
+        statsLbl.Text = "Cao " .. f2(hi30) .. "  •  Thấp " .. f2(lo30) .. "  •  30 giây " .. pctText(chg30)
+            .. "\nBiến động " .. f2(volatility(h, 30)) .. "%/giây  •  SMA10 " .. f2(sm10) .. "  •  SMA30 " .. f2(sm30)
+        if sm10 > sm30 * 1.002 then
+            trendLbl.Text, trendLbl.TextColor3 = "Xu hướng: Tăng ▲", GREEN
+        elseif sm10 < sm30 * 0.998 then
+            trendLbl.Text, trendLbl.TextColor3 = "Xu hướng: Giảm ▼", PINK
+        else
+            trendLbl.Text, trendLbl.TextColor3 = "Xu hướng: Đi ngang ▬", COL.sub
+        end
+
+        local lines = {}
+        for i = 1, math.min(6, #mkt.trades) do lines[#lines + 1] = mkt.trades[i] end
+        tradeLbl.Text = #lines > 0 and table.concat(lines, "\n") or "Chưa có lệnh nào"
+        newsLbl.Text = #mkt.news > 0 and table.concat(mkt.news, "\n") or "Chưa có tin"
+    end
+
+    selectTicker = function(i)
+        selIdx = i
+        refreshAll()
+    end
+
+    local function say(text, col)
+        msgLbl.Text = text
+        msgLbl.TextColor3 = col
+    end
+    local function pushTrade(text)
+        table.insert(mkt.trades, 1, text)
+        if #mkt.trades > 30 then table.remove(mkt.trades) end
+    end
+    local function qtyFor(kind, s)
+        if qtyChoice == "max" then
+            return kind == "buy" and maxBuy(s) or s.shares
+        end
+        return qtyChoice
+    end
+
+    buyBtn.Activated:Connect(function()
+        local t, s = TICKERS[selIdx], mkt.stocks[selIdx]
+        local q = qtyFor("buy", s)
+        if q <= 0 then
+            say("Không đủ xu để mua", PINK)
+            return
+        end
+        local cost = q * s.price * (1 + FEE)
+        if cost > mkt.cash + 1e-9 then
+            say("Không đủ xu để mua " .. q .. " cp", PINK)
+            return
+        end
+        mkt.cash -= cost
+        s.cost = (s.cost * s.shares + q * s.price) / (s.shares + q)
+        s.shares += q
+        pushTrade(os.date("%H:%M:%S") .. "  MUA " .. t.icon .. t.id .. " x" .. q .. " @" .. f2(s.price))
+        say("Đã mua " .. q .. " " .. t.id .. " @" .. f2(s.price), GREEN)
+        refreshAll()
+    end)
+
+    sellBtn.Activated:Connect(function()
+        local t, s = TICKERS[selIdx], mkt.stocks[selIdx]
+        local q = qtyFor("sell", s)
+        if q <= 0 then
+            say("Bạn chưa có " .. t.id .. " để bán", PINK)
+            return
+        end
+        if q > s.shares then
+            say("Chỉ đang có " .. s.shares .. " cp", PINK)
+            return
+        end
+        local proceeds = q * s.price * (1 - FEE)
+        local pnl = proceeds - q * s.cost
+        mkt.cash += proceeds
+        mkt.realized += pnl
+        s.shares -= q
+        if s.shares == 0 then s.cost = 0 end
+        pushTrade(os.date("%H:%M:%S") .. "  BÁN " .. t.icon .. t.id .. " x" .. q .. " @" .. f2(s.price)
+            .. "  " .. signedFmt(pnl))
+        say("Đã bán " .. q .. " " .. t.id .. (pnl >= 0 and "  lãi " or "  lỗ ") .. fmt(math.abs(pnl)),
+            pnl >= 0 and GREEN or PINK)
+        refreshAll()
+    end)
+
+    resetBtn.Activated:Connect(function()
+        mkt.cash, mkt.realized = CASH0, 0
+        mkt.trades = {}
+        for _, s in ipairs(mkt.stocks) do s.shares, s.cost = 0, 0 end
+        say("Đã làm lại từ đầu với 10,000 xu", COL.sub)
+        refreshAll()
+    end)
+
+    local function setMin(v, instant)
+        minimized = v
+        local size = v and UDim2.new(0, W, 0, 48) or UDim2.new(0, W, 0, H)
+        local pos
+        if v then
+            savedPos = panel.Position
+            pos = UDim2.new(0.5, 0, 0, 38)
+        else
+            pos = savedPos or UDim2.new(0.5, 0, 0.5, 0)
+        end
+        body.Visible = not v
+        minBtn.Text = v and "▢" or "—"
+        if instant then
+            panel.Size, panel.Position = size, pos
+        else
+            tween(panel, 0.22, { Size = size, Position = pos })
+        end
+    end
+
+    local function openPanel()
+        setMenu(false)
+        if minimized then setMin(false, true) end
+        panel.Visible = true
+        panel.Position = UDim2.new(0.5, 0, 0.5, 0)
+        pscale.Scale = 0.9
+        tween(pscale, 0.2, { Scale = 1 })
+        task.delay(0.1, refreshAll)
+    end
+
+    minBtn.Activated:Connect(function() setMin(not minimized) end)
+    closeBtn2.Activated:Connect(function() panel.Visible = false end)
+
+    task.spawn(function()
+        while gui.Parent do
+            task.wait(1)
+            if panel.Visible then
+                tickMarket()
+                if minimized then refreshHeader() else refreshAll() end
+            end
+        end
+    end)
+
+    for k, s in pairs(qtyStroke) do s.Transparency = (k == qtyChoice) and 0 or 1 end
+    refreshHeader()
+
+    local row = new("Frame", {
+        Size = UDim2.new(1, -6, 0, 64), BackgroundColor3 = COL.card, LayoutOrder = 25,
+    }, list)
+    corner(row, 14)
+    stroke(row, Color3.fromRGB(46, 50, 78), 1, 0.3)
+    local ib = new("Frame", {
+        Position = UDim2.new(0, 12, 0.5, -20), Size = UDim2.new(0, 40, 0, 40), BackgroundColor3 = COL.card2,
+    }, row)
+    corner(ib, 12)
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "📈", TextSize = 22,
+        Font = Enum.Font.GothamBold, TextColor3 = COL.text,
+    }, ib)
+    new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 64, 0, 11), Size = UDim2.new(1, -170, 0, 20),
+        Text = "Giải trí: Chứng khoán", Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = COL.text,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, row)
+    new("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(0, 64, 0, 33), Size = UDim2.new(1, -170, 0, 18),
+        Text = "Bảng giao dịch giữa màn hình", Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = COL.sub,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, row)
+    local play = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.new(0, 86, 0, 36),
+        BackgroundColor3 = COL.accent, Text = "MỞ ▶", Font = Enum.Font.GothamBlack, TextSize = 14,
+        TextColor3 = Color3.new(1, 1, 1), AutoButtonColor = true,
+    }, row)
+    corner(play, 12)
+    play.Activated:Connect(openPanel)
+end
+buildGame()
+
+local fab = new("TextButton", {
+    Name = "Fab", Size = UDim2.new(0, 54, 0, 54), Position = UDim2.new(0, 12, 0.5, -27),
+    BackgroundColor3 = COL.accent, Text = "☰", TextSize = 26, Font = Enum.Font.GothamBold,
+    TextColor3 = Color3.new(1, 1, 1), AutoButtonColor = false,
+}, gui)
+corner(fab, 27)
+stroke(fab, Color3.new(1, 1, 1), 2, 0.6)
+makeDraggable(fab, fab, function() setMenu(not win.Visible) end)
+
+connect(UIS.InputBegan, function(i, gp)
+    if not gp and i.KeyCode == CONFIG.MenuKey then setMenu(not win.Visible) end
+end)
+
+ENV.__LITE_MENU = function()
+    for _, k in ipairs(order) do pcall(features[k].off) end
+    clearBag(conns)
+    pcall(function() gui:Destroy() end)
+    ENV.__LITE_MENU = nil
+end
+
+switches.hud.set(true)
