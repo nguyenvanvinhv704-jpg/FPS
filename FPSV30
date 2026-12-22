@@ -1,0 +1,778 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+
+local function getGuiParent()
+    local ok, parent = pcall(function() return game:GetService("CoreGui") end)
+    if ok and parent then return parent end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GuiParent = getGuiParent()
+local oldGui = GuiParent:FindFirstChild("UltraFPSMenu")
+if oldGui then oldGui:Destroy() end
+
+local State = {
+    SkillMode = "DELETE",
+    HideFullMap = true,
+    StripMobClothes = true,
+    StripPlayerClothes = true,
+    FreezeStripNPC = true,
+    DisableAnim = true,
+    LowLighting = true,
+    Scanning = false,
+}
+
+local function getAncestorCharacter(obj)
+    local cur = obj
+    while cur and cur ~= Workspace do
+        if cur:IsA("Model") and cur:FindFirstChildOfClass("Humanoid") then
+            return cur
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local function isStaticNPC(model)
+    local cur = model.Parent
+    while cur and cur ~= Workspace do
+        local n = string.lower(cur.Name)
+        if n:find("enem") or n:find("mob") or n:find("monster") or n:find("boss") then
+            return false
+        end
+        if n:find("npc") or n:find("vendor") or n:find("shop") or n:find("quest") then
+            return true
+        end
+        cur = cur.Parent
+    end
+    if model:FindFirstChildWhichIsA("ProximityPrompt", true)
+        or model:FindFirstChildWhichIsA("Dialog", true)
+        or model:FindFirstChildWhichIsA("ClickDetector", true) then
+        return true
+    end
+    return false
+end
+
+local function isClothingItem(item)
+    return item:IsA("Shirt")
+        or item:IsA("Pants")
+        or item:IsA("ShirtGraphic")
+        or item:IsA("Accessory")
+        or item:IsA("Hat")
+        or item:IsA("CharacterMesh")
+        or item:IsA("SurfaceAppearance")
+        or item:IsA("Decal")
+        or item:IsA("Texture")
+end
+
+local function stripModelClothing(model)
+    if not model or not model.Parent then return end
+    for _, item in ipairs(model:GetDescendants()) do
+        if isClothingItem(item) then
+            pcall(function() item:Destroy() end)
+        elseif item:IsA("BasePart") then
+            pcall(function()
+                item.CastShadow = false
+                item.Reflectance = 0
+                item.Material = Enum.Material.Plastic
+            end)
+            if item:IsA("MeshPart") then
+                pcall(function() item.TextureID = "" end)
+            end
+        end
+    end
+end
+
+local function makeDraggable(frame, handle)
+    handle = handle or frame
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+local function handleVFX(obj)
+    if State.SkillMode == "OFF" or not obj or not obj.Parent then return end
+
+    if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam")
+        or obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles") then
+        if State.SkillMode == "DELETE" then
+            pcall(function()
+                obj.Enabled = false
+                if obj:IsA("ParticleEmitter") then
+                    obj.Rate = 0
+                    obj.Lifetime = NumberRange.new(0)
+                end
+                obj:Destroy()
+            end)
+        else
+            pcall(function()
+                if obj:IsA("ParticleEmitter") then
+                    obj.Rate = math.min(obj.Rate, 2)
+                    obj.Transparency = NumberSequence.new(0.85)
+                elseif obj:IsA("Trail") or obj:IsA("Beam") then
+                    obj.Transparency = NumberSequence.new(0.85)
+                elseif obj:IsA("Smoke") then
+                    obj.Opacity = 0.1
+                elseif obj:IsA("Fire") then
+                    obj.Size = 1
+                elseif obj:IsA("Sparkles") then
+                    obj.Enabled = false
+                end
+            end)
+        end
+    elseif obj:IsA("Explosion") then
+        pcall(function()
+            obj.BlastPressure = 0
+            obj.BlastRadius = 0
+            obj.Visible = false
+            if State.SkillMode == "DELETE" then obj:Destroy() end
+        end)
+    elseif obj:IsA("Highlight") or obj:IsA("ForceField") then
+        pcall(function()
+            if State.SkillMode == "DELETE" then
+                obj:Destroy()
+            elseif obj:IsA("Highlight") then
+                obj.FillTransparency = 0.9
+                obj.OutlineTransparency = 0.9
+            end
+        end)
+    elseif obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") then
+        if State.SkillMode == "DELETE" then
+            pcall(function() obj.Enabled = false end)
+        else
+            pcall(function() obj.Brightness = math.min(obj.Brightness, 0.3) end)
+        end
+    end
+end
+
+local hookedAnimators = setmetatable({}, { __mode = "k" })
+local function optimizeAnimator(animator)
+    if not State.DisableAnim or not animator then return end
+    if not hookedAnimators[animator] then
+        hookedAnimators[animator] = true
+        pcall(function()
+            animator.AnimationPlayed:Connect(function(track)
+                if State.DisableAnim then
+                    track:Stop(0)
+                end
+            end)
+        end)
+    end
+    pcall(function()
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            track:Stop(0)
+        end
+    end)
+end
+
+local frozenNPCs = setmetatable({}, { __mode = "k" })
+local function freezeNPC(model)
+    if not State.FreezeStripNPC or not model or not model.Parent then return end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function()
+            hum.WalkSpeed = 0
+            hum.JumpPower = 0
+            hum.JumpHeight = 0
+            hum.AutoRotate = false
+            hum.PlatformStand = true
+        end)
+        local animator = hum:FindFirstChildOfClass("Animator")
+        if animator then optimizeAnimator(animator) end
+    end
+
+    local animateScript = model:FindFirstChild("Animate")
+    if animateScript and animateScript:IsA("BaseScript") then
+        pcall(function() animateScript.Disabled = true end)
+    end
+
+    local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+    if hrp and hrp:IsA("BasePart") then
+        pcall(function()
+            hrp.Anchored = true
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+        frozenNPCs[hrp] = true
+    end
+end
+
+local function unfreezeNPCs()
+    for hrp in pairs(frozenNPCs) do
+        if hrp and hrp.Parent then
+            pcall(function() hrp.Anchored = false end)
+        end
+    end
+    table.clear(frozenNPCs)
+end
+
+local function applyLighting()
+    if not State.LowLighting then return end
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        Lighting.FogStart = 9e9
+        Lighting.Brightness = 1
+        Lighting.EnvironmentDiffuseScale = 0
+        Lighting.EnvironmentSpecularScale = 0
+    end)
+    for _, obj in ipairs(Lighting:GetDescendants()) do
+        if obj:IsA("PostEffect") or obj:IsA("Clouds") then
+            pcall(function() obj.Enabled = false end)
+        elseif obj:IsA("Atmosphere") or obj:IsA("Sky") then
+            pcall(function() obj:Destroy() end)
+        end
+    end
+    pcall(function()
+        local terrain = Workspace:FindFirstChildOfClass("Terrain")
+        if terrain then
+            terrain.WaterWaveSize = 0
+            terrain.WaterWaveSpeed = 0
+            terrain.WaterReflectance = 0
+            terrain.WaterTransparency = 1
+            pcall(function() terrain.Decoration = false end)
+        end
+    end)
+end
+
+local function processObject(obj)
+    if not obj or not obj.Parent then return end
+
+    handleVFX(obj)
+    if not obj.Parent then return end
+
+    if obj:IsA("Animator") then
+        optimizeAnimator(obj)
+        return
+    elseif obj:IsA("BaseScript") and obj.Name == "Animate" and State.DisableAnim then
+        pcall(function() obj.Disabled = true end)
+        return
+    end
+
+    local charModel = getAncestorCharacter(obj)
+    if charModel then
+        local plr = Players:GetPlayerFromCharacter(charModel)
+
+        if plr then
+            if State.StripPlayerClothes and plr.Name ~= "" then
+                if isClothingItem(obj) then
+                    pcall(function() obj:Destroy() end)
+                elseif obj:IsA("BasePart") then
+                    pcall(function()
+                        obj.CastShadow = false
+                        obj.Reflectance = 0
+                        obj.Material = Enum.Material.Plastic
+                    end)
+                    if obj:IsA("MeshPart") then
+                        pcall(function() obj.TextureID = "" end)
+                    end
+                elseif obj == charModel then
+                    stripModelClothing(charModel)
+                end
+            end
+            return
+        end
+
+        if isStaticNPC(charModel) then
+            if State.FreezeStripNPC then
+                if isClothingItem(obj) then
+                    pcall(function() obj:Destroy() end)
+                elseif obj == charModel or obj:IsA("Humanoid") or obj.Name == "HumanoidRootPart" then
+                    freezeNPC(charModel)
+                    stripModelClothing(charModel)
+                elseif obj:IsA("BasePart") then
+                    pcall(function()
+                        obj.CastShadow = false
+                        obj.Material = Enum.Material.Plastic
+                        obj.Reflectance = 0
+                    end)
+                    if obj:IsA("MeshPart") then
+                        pcall(function() obj.TextureID = "" end)
+                    end
+                end
+            end
+        else
+            if State.StripMobClothes then
+                if isClothingItem(obj) then
+                    pcall(function() obj:Destroy() end)
+                elseif obj:IsA("BasePart") then
+                    pcall(function()
+                        obj.CastShadow = false
+                        obj.Material = Enum.Material.Plastic
+                        obj.Reflectance = 0
+                    end)
+                    if obj:IsA("MeshPart") then
+                        pcall(function() obj.TextureID = "" end)
+                    end
+                elseif obj == charModel then
+                    stripModelClothing(charModel)
+                end
+            end
+        end
+        return
+    end
+
+    if State.HideFullMap then
+        if obj:IsA("BasePart") and not obj:IsA("Terrain") then
+            pcall(function()
+                obj.Transparency = 1
+                obj.CastShadow = false
+                obj.Reflectance = 0
+                obj.Material = Enum.Material.Plastic
+            end)
+            if obj:IsA("MeshPart") then
+                pcall(function() obj.TextureID = "" end)
+            end
+        elseif obj:IsA("Decal") or obj:IsA("Texture") then
+            pcall(function() obj.Transparency = 1 end)
+        elseif obj:IsA("SpecialMesh") then
+            pcall(function() obj.TextureId = "" end)
+        elseif obj:IsA("SurfaceAppearance") then
+            pcall(function() obj:Destroy() end)
+        end
+    end
+end
+
+local function runFullScan()
+    if State.Scanning then return end
+    State.Scanning = true
+    applyLighting()
+    task.spawn(function()
+        local list = Workspace:GetDescendants()
+        for i = 1, #list do
+            processObject(list[i])
+            if i % 350 == 0 then
+                task.wait()
+            end
+        end
+        State.Scanning = false
+    end)
+end
+
+Workspace.DescendantAdded:Connect(function(obj)
+    task.defer(processObject, obj)
+end)
+
+Lighting.DescendantAdded:Connect(function(obj)
+    if not State.LowLighting then return end
+    task.defer(function()
+        if obj:IsA("PostEffect") or obj:IsA("Clouds") then
+            pcall(function() obj.Enabled = false end)
+        elseif obj:IsA("Atmosphere") or obj:IsA("Sky") then
+            pcall(function() obj:Destroy() end)
+        end
+    end)
+end)
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "UltraFPSMenu"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = GuiParent
+
+local function addCorner(obj, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r)
+    c.Parent = obj
+    return c
+end
+
+local function addStroke(obj, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color = color
+    s.Thickness = thickness or 1
+    s.Transparency = transparency or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = obj
+    return s
+end
+
+local TogglePill = Instance.new("TextButton")
+TogglePill.Name = "TogglePill"
+TogglePill.Size = UDim2.new(0, 118, 0, 24)
+TogglePill.Position = UDim2.new(0, 12, 0, 12)
+TogglePill.BackgroundColor3 = Color3.fromRGB(13, 16, 24)
+TogglePill.BackgroundTransparency = 0.08
+TogglePill.AutoButtonColor = false
+TogglePill.TextColor3 = Color3.fromRGB(95, 240, 165)
+TogglePill.Font = Enum.Font.GothamBold
+TogglePill.TextSize = 10
+TogglePill.Text = "FPS -- • --ms"
+TogglePill.Parent = ScreenGui
+addCorner(TogglePill, 12)
+addStroke(TogglePill, Color3.fromRGB(70, 200, 135), 1, 0.35)
+makeDraggable(TogglePill, TogglePill)
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 206, 0, 268)
+MainFrame.Position = UDim2.new(0, 12, 0, 42)
+MainFrame.BackgroundColor3 = Color3.fromRGB(14, 17, 25)
+MainFrame.BackgroundTransparency = 0.06
+MainFrame.ClipsDescendants = true
+MainFrame.Active = true
+MainFrame.Parent = ScreenGui
+addCorner(MainFrame, 12)
+addStroke(MainFrame, Color3.fromRGB(72, 86, 118), 1, 0.3)
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 28)
+Header.BackgroundColor3 = Color3.fromRGB(28, 35, 52)
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+addCorner(Header, 12)
+
+local headerGrad = Instance.new("UIGradient", Header)
+headerGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(38, 48, 74)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 25, 38)),
+})
+headerGrad.Rotation = 0
+
+local HeaderPatch = Instance.new("Frame")
+HeaderPatch.Size = UDim2.new(1, 0, 0, 10)
+HeaderPatch.Position = UDim2.new(0, 0, 1, -10)
+HeaderPatch.BackgroundColor3 = Color3.fromRGB(20, 25, 38)
+HeaderPatch.BackgroundTransparency = 0.35
+HeaderPatch.BorderSizePixel = 0
+HeaderPatch.Parent = Header
+
+makeDraggable(MainFrame, Header)
+
+local AccentDot = Instance.new("Frame")
+AccentDot.Size = UDim2.new(0, 6, 0, 6)
+AccentDot.Position = UDim2.new(0, 10, 0.5, -3)
+AccentDot.BackgroundColor3 = Color3.fromRGB(95, 240, 165)
+AccentDot.BorderSizePixel = 0
+AccentDot.Parent = Header
+addCorner(AccentDot, 3)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -48, 1, 0)
+Title.Position = UDim2.new(0, 21, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "ULTRA FPS"
+Title.TextColor3 = Color3.fromRGB(235, 240, 255)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 11
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 20, 0, 20)
+CloseBtn.Position = UDim2.new(1, -25, 0.5, -10)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(215, 65, 80)
+CloseBtn.BackgroundTransparency = 0.15
+CloseBtn.AutoButtonColor = false
+CloseBtn.Text = "×"
+CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 13
+CloseBtn.Parent = Header
+addCorner(CloseBtn, 6)
+
+local StatsBar = Instance.new("Frame")
+StatsBar.Size = UDim2.new(1, -16, 0, 22)
+StatsBar.Position = UDim2.new(0, 8, 0, 33)
+StatsBar.BackgroundColor3 = Color3.fromRGB(9, 12, 18)
+StatsBar.BackgroundTransparency = 0.2
+StatsBar.BorderSizePixel = 0
+StatsBar.Parent = MainFrame
+addCorner(StatsBar, 7)
+addStroke(StatsBar, Color3.fromRGB(48, 58, 82), 1, 0.45)
+
+local StatsFps = Instance.new("TextLabel")
+StatsFps.Size = UDim2.new(0.5, -4, 1, 0)
+StatsFps.Position = UDim2.new(0, 6, 0, 0)
+StatsFps.BackgroundTransparency = 1
+StatsFps.Text = "FPS: --"
+StatsFps.TextColor3 = Color3.fromRGB(95, 240, 165)
+StatsFps.Font = Enum.Font.GothamBold
+StatsFps.TextSize = 10
+StatsFps.TextXAlignment = Enum.TextXAlignment.Left
+StatsFps.Parent = StatsBar
+
+local StatsPing = Instance.new("TextLabel")
+StatsPing.Size = UDim2.new(0.5, -6, 1, 0)
+StatsPing.Position = UDim2.new(0.5, 0, 0, 0)
+StatsPing.BackgroundTransparency = 1
+StatsPing.Text = "Ping: -- ms"
+StatsPing.TextColor3 = Color3.fromRGB(145, 190, 255)
+StatsPing.Font = Enum.Font.GothamSemibold
+StatsPing.TextSize = 10
+StatsPing.TextXAlignment = Enum.TextXAlignment.Right
+StatsPing.Parent = StatsBar
+
+local BtnContainer = Instance.new("Frame")
+BtnContainer.Size = UDim2.new(1, -16, 1, -67)
+BtnContainer.Position = UDim2.new(0, 8, 0, 61)
+BtnContainer.BackgroundTransparency = 1
+BtnContainer.Parent = MainFrame
+
+local Layout = Instance.new("UIListLayout", BtnContainer)
+Layout.Padding = UDim.new(0, 4)
+Layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local ApplyAllBtn = Instance.new("TextButton")
+ApplyAllBtn.LayoutOrder = 1
+ApplyAllBtn.Size = UDim2.new(1, 0, 0, 24)
+ApplyAllBtn.BackgroundColor3 = Color3.fromRGB(240, 118, 42)
+ApplyAllBtn.AutoButtonColor = false
+ApplyAllBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ApplyAllBtn.Font = Enum.Font.GothamBold
+ApplyAllBtn.TextSize = 10
+ApplyAllBtn.Text = "TỐI ƯU NHẤT (1 CHẠM)"
+ApplyAllBtn.Parent = BtnContainer
+addCorner(ApplyAllBtn, 7)
+
+local applyGrad = Instance.new("UIGradient", ApplyAllBtn)
+applyGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 130, 50)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(220, 80, 45)),
+})
+
+local function createRow(order, labelText)
+    local btn = Instance.new("TextButton")
+    btn.LayoutOrder = order
+    btn.Size = UDim2.new(1, 0, 0, 21)
+    btn.BackgroundColor3 = Color3.fromRGB(24, 29, 42)
+    btn.BackgroundTransparency = 0.1
+    btn.AutoButtonColor = false
+    btn.Text = ""
+    btn.Parent = BtnContainer
+    addCorner(btn, 6)
+    local stroke = addStroke(btn, Color3.fromRGB(52, 62, 86), 1, 0.55)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -48, 1, 0)
+    lbl.Position = UDim2.new(0, 8, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = labelText
+    lbl.TextColor3 = Color3.fromRGB(215, 224, 242)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 10
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = btn
+
+    local badge = Instance.new("TextLabel")
+    badge.Size = UDim2.new(0, 36, 0, 14)
+    badge.Position = UDim2.new(1, -40, 0.5, -7)
+    badge.BackgroundColor3 = Color3.fromRGB(48, 56, 74)
+    badge.TextColor3 = Color3.fromRGB(245, 248, 255)
+    badge.Font = Enum.Font.GothamBold
+    badge.TextSize = 8
+    badge.Text = "TẮT"
+    badge.Parent = btn
+    addCorner(badge, 4)
+
+    return btn, badge, stroke
+end
+
+local function setToggleVisual(badge, stroke, enabled)
+    if enabled then
+        badge.Text = "BẬT"
+        badge.BackgroundColor3 = Color3.fromRGB(36, 165, 105)
+        stroke.Color = Color3.fromRGB(52, 165, 112)
+        stroke.Transparency = 0.45
+    else
+        badge.Text = "TẮT"
+        badge.BackgroundColor3 = Color3.fromRGB(62, 70, 90)
+        stroke.Color = Color3.fromRGB(52, 62, 86)
+        stroke.Transparency = 0.6
+    end
+end
+
+local SkillBtn, SkillBadge, SkillStroke = createRow(2, "1. Chiêu (VFX)")
+local function updateSkillVisual()
+    if State.SkillMode == "DELETE" then
+        SkillBadge.Text = "XÓA"
+        SkillBadge.BackgroundColor3 = Color3.fromRGB(205, 62, 72)
+        SkillStroke.Color = Color3.fromRGB(205, 62, 72)
+        SkillStroke.Transparency = 0.45
+    elseif State.SkillMode == "FADE" then
+        SkillBadge.Text = "MỜ"
+        SkillBadge.BackgroundColor3 = Color3.fromRGB(210, 150, 38)
+        SkillStroke.Color = Color3.fromRGB(210, 150, 38)
+        SkillStroke.Transparency = 0.45
+    else
+        SkillBadge.Text = "GIỮ"
+        SkillBadge.BackgroundColor3 = Color3.fromRGB(62, 70, 90)
+        SkillStroke.Color = Color3.fromRGB(52, 62, 86)
+        SkillStroke.Transparency = 0.6
+    end
+end
+updateSkillVisual()
+
+local MapBtn, MapBadge, MapStroke = createRow(3, "2. Ẩn Full Map")
+setToggleVisual(MapBadge, MapStroke, State.HideFullMap)
+
+local MobBtn, MobBadge, MobStroke = createRow(4, "3. Quái: xóa đồ")
+setToggleVisual(MobBadge, MobStroke, State.StripMobClothes)
+
+local PlayerBtn, PlayerBadge, PlayerStroke = createRow(5, "4. Ng chơi: xóa đồ")
+setToggleVisual(PlayerBadge, PlayerStroke, State.StripPlayerClothes)
+
+local NPCBtn, NPCBadge, NPCStroke = createRow(6, "5. NPC: đứng yên")
+setToggleVisual(NPCBadge, NPCStroke, State.FreezeStripNPC)
+
+local AnimBtn, AnimBadge, AnimStroke = createRow(7, "6. Tắt hoạt ảnh")
+setToggleVisual(AnimBadge, AnimStroke, State.DisableAnim)
+
+local LightBtn, LightBadge, LightStroke = createRow(8, "7. Đồ họa thấp")
+setToggleVisual(LightBadge, LightStroke, State.LowLighting)
+
+TogglePill.MouseButton1Click:Connect(function()
+    MainFrame.Visible = not MainFrame.Visible
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+    MainFrame.Visible = false
+end)
+
+ApplyAllBtn.MouseButton1Click:Connect(function()
+    State.SkillMode = "DELETE"
+    State.HideFullMap = true
+    State.StripMobClothes = true
+    State.StripPlayerClothes = true
+    State.FreezeStripNPC = true
+    State.DisableAnim = true
+    State.LowLighting = true
+    updateSkillVisual()
+    setToggleVisual(MapBadge, MapStroke, true)
+    setToggleVisual(MobBadge, MobStroke, true)
+    setToggleVisual(PlayerBadge, PlayerStroke, true)
+    setToggleVisual(NPCBadge, NPCStroke, true)
+    setToggleVisual(AnimBadge, AnimStroke, true)
+    setToggleVisual(LightBadge, LightStroke, true)
+    runFullScan()
+end)
+
+SkillBtn.MouseButton1Click:Connect(function()
+    if State.SkillMode == "DELETE" then
+        State.SkillMode = "FADE"
+    elseif State.SkillMode == "FADE" then
+        State.SkillMode = "OFF"
+    else
+        State.SkillMode = "DELETE"
+    end
+    updateSkillVisual()
+    if State.SkillMode ~= "OFF" then runFullScan() end
+end)
+
+MapBtn.MouseButton1Click:Connect(function()
+    State.HideFullMap = not State.HideFullMap
+    setToggleVisual(MapBadge, MapStroke, State.HideFullMap)
+    if State.HideFullMap then runFullScan() end
+end)
+
+MobBtn.MouseButton1Click:Connect(function()
+    State.StripMobClothes = not State.StripMobClothes
+    setToggleVisual(MobBadge, MobStroke, State.StripMobClothes)
+    if State.StripMobClothes then runFullScan() end
+end)
+
+PlayerBtn.MouseButton1Click:Connect(function()
+    State.StripPlayerClothes = not State.StripPlayerClothes
+    setToggleVisual(PlayerBadge, PlayerStroke, State.StripPlayerClothes)
+    if State.StripPlayerClothes then runFullScan() end
+end)
+
+NPCBtn.MouseButton1Click:Connect(function()
+    State.FreezeStripNPC = not State.FreezeStripNPC
+    setToggleVisual(NPCBadge, NPCStroke, State.FreezeStripNPC)
+    if State.FreezeStripNPC then
+        runFullScan()
+    else
+        unfreezeNPCs()
+    end
+end)
+
+AnimBtn.MouseButton1Click:Connect(function()
+    State.DisableAnim = not State.DisableAnim
+    setToggleVisual(AnimBadge, AnimStroke, State.DisableAnim)
+    if State.DisableAnim then runFullScan() end
+end)
+
+LightBtn.MouseButton1Click:Connect(function()
+    State.LowLighting = not State.LowLighting
+    setToggleVisual(LightBadge, LightStroke, State.LowLighting)
+    if State.LowLighting then applyLighting() end
+end)
+
+local frameCount = 0
+local elapsed = 0
+
+RunService.RenderStepped:Connect(function(dt)
+    frameCount = frameCount + 1
+    elapsed = elapsed + dt
+    if elapsed >= 0.4 then
+        local fps = math.floor((frameCount / elapsed) + 0.5)
+        frameCount = 0
+        elapsed = 0
+
+        local ping = 0
+        local ok = pcall(function()
+            local item = Stats.Network.ServerStatsItem:FindFirstChild("Data Ping")
+            if item then
+                ping = math.floor(item:GetValue() + 0.5)
+            end
+        end)
+        if not ok or ping == 0 then
+            pcall(function()
+                ping = math.floor((LocalPlayer:GetNetworkPing() * 1000) + 0.5)
+            end)
+        end
+
+        local color
+        if fps >= 50 then
+            color = Color3.fromRGB(95, 240, 165)
+        elseif fps >= 30 then
+            color = Color3.fromRGB(245, 200, 75)
+        else
+            color = Color3.fromRGB(255, 95, 105)
+        end
+
+        AccentDot.BackgroundColor3 = color
+        StatsFps.TextColor3 = color
+        StatsFps.Text = string.format("FPS: %d", fps)
+        StatsPing.Text = string.format("Ping: %dms", ping)
+        TogglePill.TextColor3 = color
+        TogglePill.Text = string.format("%d FPS • %dms", fps, ping)
+    end
+end)
+
+runFullScan()
